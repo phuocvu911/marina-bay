@@ -124,6 +124,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		if !strings.EqualFold(b.UUID, fleetUUID) {
 			continue // ambient iBeacon, not ours
 		}
+		if assetName(b.Minor) == "" {
+			continue // fleet beacon, but not in the asset registry — don't track it
+		}
 		s.tracker.Observe(b.Minor, gatewayMAC, e.RSSI)
 		if s.verbose {
 			log.Printf("sighting: minor=%d (%s) rssi=%d via %s", b.Minor, assetName(b.Minor), e.RSSI, gatewayMAC)

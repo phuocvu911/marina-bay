@@ -1,6 +1,9 @@
 package main
 
 import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -12,12 +15,31 @@ import (
 )
 
 // The exact sample batch from the G1-E capture: one heartbeat, one sighting
-// whose raw payload decodes to fleet UUID, minor 0.
+// whose raw payload decodes to fleet UUID, minor 0 — not in the asset
+// registry, so it's the fixture for "unregistered beacon" behaviour.
 const sampleBatch = `[
   {"gateway":"ac233fc26fb0","timestamp":1782556716937,"seq":146},
   {"mac":"c3000076542a","timestamp":1782556717035,"rssi":-35,
    "raw":"AgEGGv9MAAIV4sVttd/7SNKwYND1pxCW4AAAAADF"}
 ]`
+
+// ibeaconRaw builds the base64 advertising payload parseIBeacon expects, for
+// a synthetic sighting of a specific (registered) minor — sampleBatch's real
+// G1-E capture is pinned to minor 0, which isn't in the asset registry.
+func ibeaconRaw(t *testing.T, uuidHex string, major, minor uint16, txPower int8) string {
+	t.Helper()
+	uuidBytes, err := hex.DecodeString(strings.ReplaceAll(uuidHex, "-", ""))
+	if err != nil {
+		t.Fatalf("bad UUID fixture %q: %v", uuidHex, err)
+	}
+	payload := []byte{0x4C, 0x00, 0x02, 0x15}
+	payload = append(payload, uuidBytes...)
+	payload = binary.BigEndian.AppendUint16(payload, major)
+	payload = binary.BigEndian.AppendUint16(payload, minor)
+	payload = append(payload, byte(txPower))
+	adv := append([]byte{byte(len(payload) + 1), 0xFF}, payload...)
+	return base64.StdEncoding.EncodeToString(adv)
+}
 
 func newTestServer() *httptest.Server {
 	return httptest.NewServer(NewServer(NewTracker(), false).Routes())
@@ -40,7 +62,10 @@ func getAssets(t *testing.T, ts *httptest.Server, query string) []AssetView {
 	return views
 }
 
-func TestIngestSampleBatch(t *testing.T) {
+// sampleBatch's sighting is minor 0, which isn't in the asset registry — the
+// gateway heartbeat must still land, but the beacon itself must not be
+// tracked (it's not part of the fleet we care about).
+func TestIngestUnregisteredBeaconNotTracked(t *testing.T) {
 	ts := newTestServer()
 	defer ts.Close()
 
@@ -53,16 +78,57 @@ func TestIngestSampleBatch(t *testing.T) {
 		t.Fatalf("POST /ingest status = %d, want 200", res.StatusCode)
 	}
 
-	// The sighting (minor 0, unregistered) must show up in West Wing.
 	for _, v := range getAssets(t, ts, "") {
 		if v.Minor == 0 {
-			if v.Zone != "West Wing" || !v.Online {
-				t.Errorf("minor 0 view = %+v, want online in West Wing", v)
+			t.Errorf("unregistered minor 0 appeared in /api/assets: %+v, want it ignored", v)
+		}
+	}
+
+	res, err = http.Get(ts.URL + "/api/gateways")
+	if err != nil {
+		t.Fatalf("GET /api/gateways: %v", err)
+	}
+	defer res.Body.Close()
+	var gws []GatewayView
+	if err := json.NewDecoder(res.Body).Decode(&gws); err != nil {
+		t.Fatalf("decode gateways: %v", err)
+	}
+	for _, g := range gws {
+		if g.MAC == "ac233fc26fb0" && g.SecondsSinceBeat < 0 {
+			t.Error("gateway heartbeat missing even though the beacon sighting was dropped")
+		}
+	}
+}
+
+// A sighting of a beacon that *is* in the registry must still be tracked
+// normally — the filter in handleIngest only drops unregistered minors.
+func TestIngestRegisteredBeaconTracked(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	batch := fmt.Sprintf(`[
+	  {"gateway":"ac233fc26fb0","timestamp":1782556716937,"seq":146},
+	  {"mac":"c3000076542a","timestamp":1782556717035,"rssi":-35,"raw":%q}
+	]`, ibeaconRaw(t, fleetUUID, 1, 1, -59)) // minor 1 = cradle
+
+	res, err := http.Post(ts.URL+"/ingest", "application/json", strings.NewReader(batch))
+	if err != nil {
+		t.Fatalf("POST /ingest: %v", err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("POST /ingest status = %d, want 200", res.StatusCode)
+	}
+
+	for _, v := range getAssets(t, ts, "") {
+		if v.Minor == 1 {
+			if v.Name != "cradle" || v.Zone != "zoomedgrid2" || !v.Online {
+				t.Errorf("cradle view = %+v, want online in zoomedgrid2", v)
 			}
 			return
 		}
 	}
-	t.Error("ingested beacon (minor 0) missing from /api/assets")
+	t.Error("registered beacon (minor 1, cradle) missing from /api/assets")
 }
 
 func TestIngestGarbageStillReturns200(t *testing.T) {
@@ -90,7 +156,12 @@ func TestIngestCapsBodySize(t *testing.T) {
 		res.Body.Close()
 	}
 
-	res, err := http.Post(ts.URL+"/ingest", "application/json", strings.NewReader(sampleBatch))
+	batch := fmt.Sprintf(`[
+	  {"gateway":"ac233fc26fb0","timestamp":1782556716937,"seq":146},
+	  {"mac":"c3000076542a","timestamp":1782556717035,"rssi":-35,"raw":%q}
+	]`, ibeaconRaw(t, fleetUUID, 1, 1, -59)) // minor 1 = cradle, a registered asset
+
+	res, err := http.Post(ts.URL+"/ingest", "application/json", strings.NewReader(batch))
 	if err != nil {
 		t.Fatalf("POST /ingest after an oversized body: %v", err)
 	}
@@ -99,7 +170,7 @@ func TestIngestCapsBodySize(t *testing.T) {
 		t.Fatalf("status after an oversized body = %d, want 200", res.StatusCode)
 	}
 	for _, v := range getAssets(t, ts, "") {
-		if v.Minor == 0 {
+		if v.Minor == 1 {
 			return
 		}
 	}

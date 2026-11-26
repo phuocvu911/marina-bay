@@ -1,9 +1,13 @@
 package main
 
-import "strings"
+import (
+	"math"
+	"strings"
+)
 
 // Registries for the MVP. Hardcoded on purpose — edit and redeploy.
-// The beacon only carries a number; names, sectors and map geometry live here.
+// The beacon only carries a number; names, sectors and gateway positions live
+// here.
 
 // fleetUUID: only iBeacons with this UUID are tracked, so ambient iBeacons
 // from phones or other people's beacons in the building can't pollute the
@@ -11,40 +15,81 @@ import "strings"
 // beacons a custom UUID in BeaconSET+, change this one constant.
 const fleetUUID = "E2C56DB5-DFFB-48D2-B060-D0F5A71096E0"
 
-// Zone is one sector of the floor — the area a single gateway owns.
+// Zone is one sector of the marina: the area a single gateway owns.
 //
-// Geometry is normalised 0..1 over the floor plan with the origin at the
-// top-left, so the map renders at any size and the hand-drawn schematic can
-// be swapped for a real floor-plan image without touching these numbers.
+// Only Name, MAC and the gateway's GPS position (Lat/Lon) are configured by
+// hand. Everything the map and the position estimator need is derived from
+// Lat/Lon at startup (see gatewayZone below and geo.go), so moving a gateway
+// is a one-line coordinate change.
 //
-// Sectors are full-depth vertical bands on purpose. The floor is roughly 4:1
-// west to east, so RSSI can separate one end from the other, but it cannot
-// tell the north desks from the south desks a few metres away. Claiming
-// north/south resolution would be inventing precision the radio doesn't have.
+// The map is an aerial photo of the HSK (Helsingfors Segelklubb) marina at
+// Lauttasaari (static/hsk_aerial_2026.jpg), georeferenced by mapBounds in
+// geo.go.
 type Zone struct {
 	Name string `json:"name"`
 	MAC  string `json:"mac"` // gateway MAC, lowercase hex, as sent in the heartbeat
 
-	// Sector rectangle on the floor plan.
-	X float64 `json:"x"`
-	Y float64 `json:"y"`
-	W float64 `json:"w"`
-	H float64 `json:"h"`
+	// Where the gateway is mounted, WGS84 decimal degrees. Read it off a
+	// phone map app (long-press while standing at the gateway).
+	Lat float64 `json:"lat"`
+	Lon float64 `json:"lon"`
 
-	// Where the gateway itself is mounted, for the map marker. Placed on the
-	// escape corridor, which is where the power and the clear ceiling run are.
+	// Side length, in metres, of the square sector highlight centred on the
+	// gateway. 0 means defaultSectorM. Purely visual: zone resolution is
+	// loudest-gateway-wins, so the sector is wherever this gateway wins.
+	SectorM float64 `json:"-"`
+
+	// Derived from Lat/Lon at startup; don't set by hand.
+	//
+	// X, Y, W, H: sector rectangle on the map, normalised 0..1 from the
+	// top-left. GwX, GwY: gateway marker, same space.
+	X   float64 `json:"x"`
+	Y   float64 `json:"y"`
+	W   float64 `json:"w"`
+	H   float64 `json:"h"`
 	GwX float64 `json:"gw_x"`
 	GwY float64 `json:"gw_y"`
+
+	// Gateway position in map metres (see geo.go), used by the position
+	// estimator.
+	xM, yM float64
 }
 
-// zones lists the floor west to east — one gateway per sector. Boundaries
-// follow the architecture rather than equal quarters: the west end is cut up
-// into small rooms, the east half is open-plan desking.
+const defaultSectorM = 60.0
+
+// zones is one entry per gateway.
+//
+// TODO: Lat/Lon below are PLACEHOLDERS, picked by eye off the aerial photo
+// so the map has something sensible to show. Replace each with the gateway's
+// real GPS position once it's measured on site.
 var zones = []Zone{
-	{Name: "West Wing", MAC: "ac233fc26fb0", X: 0.00, Y: 0, W: 0.14, H: 1, GwX: 0.07, GwY: 0.80},
-	{Name: "Stair A", MAC: "ac233fc270d4", X: 0.14, Y: 0, W: 0.16, H: 1, GwX: 0.22, GwY: 0.80},
-	{Name: "Central Office", MAC: "ac233fc26fad", X: 0.30, Y: 0, W: 0.32, H: 1, GwX: 0.46, GwY: 0.80},
-	{Name: "East Office", MAC: "ac233fc26fb8", X: 0.62, Y: 0, W: 0.38, H: 1, GwX: 0.80, GwY: 0.80},
+	// Gateway 1.
+	{Name: "zoomedgrid2", MAC: "AC:23:3F:C2:6F:B0", Lat: 60.15245, Lon: 24.89276},
+	// Gateway 2.
+	{Name: "zoomedgrid3", MAC: "AC:23:3F:C2:6F:AD", Lat: 60.15194, Lon: 24.89300},
+	// Gateway 4.
+	{Name: "raceoffice", MAC: "AC:23:3F:C2:70:D4", Lat: 60.15119, Lon: 24.89180},
+	// Gateway 3.
+	{Name: "clubhouse", MAC: "AC:23:3F:C2:6F:B8", Lat: 60.15164, Lon: 24.89147},
+}
+
+// deriveGeometry fills in a zone's map geometry from its Lat/Lon.
+func (z *Zone) deriveGeometry() {
+	z.xM, z.yM = latLonToMetres(z.Lat, z.Lon)
+	z.GwX, z.GwY = metresToMap(z.xM, z.yM)
+
+	side := z.SectorM
+	if side <= 0 {
+		side = defaultSectorM
+	}
+	// Clip the sector square to the map so a gateway near an edge doesn't
+	// produce an overlay hanging off the image.
+	x0, y0 := metresToMap(z.xM-side/2, z.yM-side/2)
+	x1, y1 := metresToMap(z.xM+side/2, z.yM+side/2)
+	x0, y0 = math.Max(x0, 0), math.Max(y0, 0)
+	x1, y1 = math.Min(x1, 1), math.Min(y1, 1)
+	z.X, z.Y = x0, y0
+	z.W, z.H = math.Max(x1-x0, 0), math.Max(y1-y0, 0)
 }
 
 // normalizeMAC folds a MAC to the form the gateway sends it in: lowercase
@@ -70,6 +115,7 @@ var gatewayZone = func() map[string]*Zone {
 	m := make(map[string]*Zone, len(zones))
 	for i := range zones {
 		zones[i].MAC = normalizeMAC(zones[i].MAC)
+		zones[i].deriveGeometry()
 		m[zones[i].MAC] = &zones[i]
 	}
 	return m

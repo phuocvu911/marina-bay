@@ -8,7 +8,8 @@
   :root {
     --bg: #f4f6f8; --card: #ffffff; --ink: #1b2733; --muted: #62707d;
     --accent: #0b6e99; --online: #2e9e5b; --offline: #98a4ae;
-    --highlight: #ffd166; --escape: #b7e4c7; --line: #cdd6dd;
+    --hit: #2e9e5b; --escape: #b7e4c7; --line: #cdd6dd; --asset-dot: #e2402c;
+    --tri-dot: #8e44ad; --rob-dot: #f39c12;
   }
   * { box-sizing: border-box; }
   body {
@@ -22,15 +23,17 @@
     border: 1px solid var(--line); border-radius: .6rem; background: var(--card);
   }
 
-  /* Floor plan: schematic underneath, sector overlay on top. Both are boxed
-     by #floorplan, so the normalised sector rectangles line up at any size. */
+  /* Map: georeferenced aerial photo underneath, sector overlay on top. Both
+     are boxed by #floorplan, whose aspect ratio matches the photo exactly
+     (2112x3022), so the normalised positions line up at any size. */
   #floorplan {
-    position: relative; aspect-ratio: 1000 / 250; margin: 1rem 0;
+    position: relative; aspect-ratio: 2112 / 3022; margin: 1rem 0 .3rem;
     background: var(--card); border: 1px solid var(--line);
     border-radius: .6rem; overflow: hidden;
   }
-  #floorplan svg.plan {
+  #floorplan svg.plan, #floorplan img.plan {
     position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+    object-fit: cover;
   }
   .wall { fill: none; stroke: #4a5a68; stroke-width: 3; }
   .wall.thin { stroke-width: 1.4; }
@@ -43,17 +46,17 @@
 
   #sectors { position: absolute; inset: 0; }
   .sector {
-    position: absolute; border-right: 1px dashed var(--line);
+    position: absolute; border: 1px dashed rgba(255, 255, 255, .55);
+    border-radius: .3rem;
     display: flex; align-items: flex-start; justify-content: center;
     transition: background .18s ease;
   }
-  #sectors .sector:last-child { border-right: 0; }
-  .sector.hit { background: rgba(255, 209, 102, .5); }
+  .sector.hit { background: rgba(46, 158, 91, .45); }
   .sector .label {
     font-size: .58rem; font-weight: 700; letter-spacing: .03em;
     text-transform: uppercase; color: var(--muted); text-align: center;
     line-height: 1.15; margin-top: 5px; padding: 2px 5px;
-    /* Sits over the north wall, so it needs its own ground to stay legible. */
+    /* Sits over the photo, so it needs its own ground to stay legible. */
     background: rgba(255, 255, 255, .84); border-radius: .25rem;
   }
   .sector.hit .label { color: var(--ink); }
@@ -64,6 +67,28 @@
     box-shadow: 0 0 0 2px var(--card); transition: background .18s ease;
   }
   .gw.dead { background: var(--offline); }
+
+  #assetdots, #tridots, #robdots { position: absolute; inset: 0; pointer-events: none; }
+  .assetdot {
+    position: absolute; width: .7rem; height: .7rem; border-radius: 50%;
+    background: var(--asset-dot); transform: translate(-50%, -50%);
+    box-shadow: 0 0 0 2px var(--card), 0 0 0 4px rgba(226, 64, 44, .35);
+    transition: left .4s ease, top .4s ease;
+  }
+  .tridot {
+    position: absolute; width: .7rem; height: .7rem; border-radius: 50%;
+    background: transparent; border: 2px solid var(--tri-dot);
+    transform: translate(-50%, -50%); box-shadow: 0 0 0 1px var(--card);
+    transition: left .4s ease, top .4s ease;
+  }
+
+  /* Diamond, so it stays distinguishable from the round dots when they overlap. */
+  .robdot {
+    position: absolute; width: .65rem; height: .65rem;
+    background: var(--rob-dot); transform: translate(-50%, -50%) rotate(45deg);
+    box-shadow: 0 0 0 2px var(--card);
+    transition: left .4s ease, top .4s ease;
+  }
 
   .legend {
     display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center;
@@ -85,6 +110,8 @@
   .zonelabel { margin-left: auto; color: var(--accent); font-weight: 600; font-size: .9rem; }
   .meta { color: var(--muted); font-size: .88rem; margin-top: .2rem; }
   #empty { color: var(--muted); text-align: center; padding: 1.5rem 0; }
+
+  .attribution { color: var(--muted); font-size: .7rem; margin: 0 0 .8rem; text-align: right; }
 </style>
 </head>
 <body>
@@ -93,67 +120,11 @@
          autocomplete="off" autofocus>
 
   <div id="floorplan">
-    <!-- Schematic of the floor, west (left) to east (right). Drop a real plan
-         at static/floorplan.png and swap this <svg> for an <img> — the sector
-         overlay below is positioned in percentages and needs no changes. -->
-    <svg class="plan" viewBox="0 0 1000 250" preserveAspectRatio="none" aria-hidden="true">
-      <defs>
-        <pattern id="desks" width="26" height="22" patternUnits="userSpaceOnUse">
-          <rect class="furn" x="4" y="5" width="18" height="12" rx="1"/>
-        </pattern>
-      </defs>
+    <!-- Georeferenced aerial photo; its lat/lon box is mapBounds in geo.go
+         (and static/hsk_aerial_2026.json). Everything below is positioned in
+         percentages derived from that box. -->
+    <img class="plan" src="/static/hsk_aerial_2026.jpg" alt="Aerial photo of the HSK marina, Lauttasaari">
 
-      <!-- escape route: corridor along the south wall, spurs to both stairs -->
-      <g class="escape">
-        <rect x="120" y="196" width="760" height="15"/>
-        <rect x="158" y="76"  width="15"  height="128"/>
-        <rect x="850" y="72"  width="15"  height="132"/>
-      </g>
-
-      <!-- Shell. The building fills the viewBox edge to edge so the sector
-           bands overlaid on top line up with the walls rather than overhanging
-           them. -->
-      <rect class="wall" x="2" y="2" width="996" height="246"/>
-      <rect class="wall thin" x="11" y="11" width="978" height="228"/>
-
-      <!-- west wing: cellular rooms + meeting tables -->
-      <g class="part">
-        <path d="M100 11 V239"/><path d="M11 92 H100"/>
-        <path d="M11 148 H100"/><path d="M11 194 H100"/>
-      </g>
-      <g class="furn">
-        <rect x="30" y="30" width="27" height="17" rx="1"/>
-        <rect x="64" y="30" width="27" height="17" rx="1"/>
-        <rect x="30" y="57" width="27" height="17" rx="1"/>
-        <rect x="64" y="57" width="27" height="17" rx="1"/>
-      </g>
-
-      <!-- lifts (west), stair A, service block -->
-      <g class="part">
-        <rect x="107" y="52" width="30" height="30"/>
-        <path d="M107 52 L137 82 M137 52 L107 82"/>
-        <rect x="112" y="100" width="72" height="82"/>
-        <rect x="345" y="82" width="128" height="90"/>
-      </g>
-      <rect class="exit" x="158" y="19" width="46" height="57" rx="2"/>
-      <text class="exitmark" x="181" y="52">A</text>
-      <text class="roomlabel" x="409" y="131">IV-KH</text>
-      <text class="roomlabel" x="148" y="145">PORTTI</text>
-
-      <!-- open-plan desking: north band full length, south band east of IV-KH -->
-      <rect x="391" y="24" width="357" height="66" fill="url(#desks)"/>
-      <rect x="481" y="108" width="267" height="66" fill="url(#desks)"/>
-      <rect x="893" y="24" width="88" height="150" fill="url(#desks)"/>
-
-      <!-- east core: lifts, rooms, stair B -->
-      <g class="part">
-        <rect x="755" y="60" width="30" height="30"/>
-        <path d="M755 60 L785 90 M785 60 L755 90"/>
-        <rect x="797" y="60" width="48" height="70"/>
-      </g>
-      <rect class="exit" x="846" y="19" width="46" height="55" rx="2"/>
-      <text class="exitmark" x="869" y="51">B</text>
-    </svg>
 
     <!-- One overlay box per sector, positioned from the normalised geometry in
          registry.go. app.js only toggles .hit; nothing here depends on JS. -->
@@ -167,12 +138,30 @@
     {{range .Zones}}
     <div class="gw" data-gw="{{.MAC}}" style="{{gatewayStyle .}}" title="{{.Name}} gateway"></div>
     {{end}}
+
+    <!-- Per-asset position dots. Populated by app.js from /api/assets'
+         x/y/has_position fields (weighted-centroid estimate, tracker.go);
+         nothing here depends on server-rendered state. -->
+    <div id="assetdots"></div>
+
+    <!-- Per-asset trilaterate() dots (tri_x/tri_y/has_trilateration), shown
+         alongside assetdots for comparison against the weighted centroid. -->
+    <div id="tridots"></div>
+
+    <!-- The same trilateration through the robust filter (robust.go:
+         outlier gate, median, One Euro): rob_x/rob_y/has_robust. -->
+    <div id="robdots"></div>
   </div>
+
+  <p class="attribution">Aerial photo © City of Helsinki (Helsingin kaupunki), 2026, CC BY 4.0</p>
 
   <div class="legend">
     <span><i class="swatch" style="background: var(--accent)"></i>gateway</span>
     <span><i class="swatch" style="background: var(--offline)"></i>no heartbeat</span>
-    <span><i class="swatch" style="background: var(--highlight)"></i>asset here</span>
+    <span><i class="swatch" style="background: var(--hit)"></i>asset here</span>
+    <span><i class="swatch" style="background: var(--asset-dot)"></i>estimated position</span>
+    <span><i class="swatch" style="background: transparent; border: 2px solid var(--tri-dot)"></i>trilaterated (EMA)</span>
+    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>trilaterated (robust filter)</span>
   </div>
 
   <div id="cards"></div>

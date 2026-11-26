@@ -1,0 +1,12 @@
+{
+  "image": "hsk_aerial_2026.jpg",
+  "source": "City of Helsinki open data WMS, layer avoindata:Ortoilmakuva_2026_5cm",
+  "license": "CC BY 4.0, attribution: City of Helsinki (Helsingin kaupunki)",
+  "crs": "EPSG:4326 (WGS84), equirectangular: pixel position is linear in lat/lon",
+  "width_px": 2112,
+  "height_px": 3022,
+  "top_left":     { "lat": 60.1558, "lon": 24.8870 },
+  "bottom_right": { "lat": 60.1490, "lon": 24.8965 },
+  "approx_size_m": { "width": 528, "height": 756 },
+  "approx_m_per_px": 0.25
+}

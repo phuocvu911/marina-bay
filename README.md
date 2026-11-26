@@ -2,8 +2,9 @@
 
 BLE asset tracking for Helsingfors Segelklubb. Assets carry Minew i3 iBeacons;
 four Minew G1-E gateways POST what they hear to this server, which resolves
-each asset to a **sector** of the floor (loudest-gateway-wins on smoothed
-RSSI) and serves a phone-friendly search UI with a floor plan.
+each asset to a **sector** of the marina (loudest-gateway-wins on smoothed
+RSSI) plus an estimated position, and serves a phone-friendly search UI on a
+georeferenced aerial map.
 
 ## Run
 
@@ -20,19 +21,23 @@ Go 1.22+, stdlib only — no dependencies, no build step.
 
 Both registries are hardcoded in `registry.go` — edit and redeploy.
 
-`zones` is the list of sectors, west to east, one gateway each:
+`zones` is the list of gateways, one sector each:
 
 ```go
-{Name: "West Wing", MAC: "ac233fc26fb0", X: 0.00, Y: 0, W: 0.14, H: 1, GwX: 0.07, GwY: 0.80}
+{Name: "clubhouse", MAC: "AC:23:3F:C2:6F:B8", Lat: 60.15164, Lon: 24.89147},
 ```
 
 - `MAC` — the gateway's MAC. Case and separators don't matter: the label on a
   G1-E prints `AC:23:3F:C2:6F:B0` while the heartbeat sends `ac233fc26fb0`, so
-  both are folded to the same key. Two entries are still `REPLACE_ME_*`
-  placeholders; fill them in with the real MACs of gateways 3–4.
-- `X, Y, W, H` — the sector rectangle on the floor plan, normalised 0..1 from
-  the top-left. This is what the map highlights.
-- `GwX, GwY` — where the gateway is mounted, for the marker on the map.
+  both are folded to the same key.
+- `Lat, Lon` — where the gateway is mounted, WGS84 decimal degrees (long-press
+  in a phone map app while standing at it). **The current values are
+  placeholders** picked off the aerial photo; replace them with measured ones.
+- `SectorM` (optional) — side of the square sector highlight around the
+  gateway, metres. Defaults to 60.
+
+The map geometry (`X, Y, W, H, GwX, GwY`) is derived from `Lat/Lon` at
+startup; don't set it by hand.
 
 `assets` maps a beacon minor number to an asset name. Beacon MACs are not
 stable; identity is the minor only. All beacons share `fleetUUID` (currently
@@ -41,29 +46,60 @@ BeaconSET+).
 
 Point each G1-E at `POST http://<server>/ingest` (HTTP, JSON mode).
 
-## The floor plan
+## The map
 
-`templates/index.html` carries a hand-drawn SVG schematic of the floor —
-shell, west-wing rooms, stairwells A and B, the IV-KH plant room, the escape
-corridor and the open-plan desking — drawn in a `0 0 1000 250` viewBox so it
-fills the map frame edge to edge.
+`static/hsk_aerial_2026.jpg` is the City of Helsinki's 2026 aerial photo
+(open data WMS layer `avoindata:Ortoilmakuva_2026_5cm`, CC BY 4.0, credited
+under the map), fetched for an exact WGS84 box:
 
-To use a real plan instead, drop it at `static/floorplan.png` and swap the
-`<svg class="plan">` element for `<img class="plan" src="/static/floorplan.png">`.
-The sector overlay is positioned in percentages over the same frame, so
-nothing else changes as long as the plan fills the image edge to edge.
+| corner | lat | lon |
+|---|---|---|
+| top-left | 60.1558 | 24.8870 |
+| bottom-right | 60.1490 | 24.8965 |
 
-Sectors are **full-depth vertical bands** on purpose. The floor is roughly 4:1
-west to east, so RSSI separates one end from the other, but it cannot tell the
-north desks from the south desks a few metres away. North/south resolution
-would be precision the radio doesn't have.
+That box is `mapBounds` in `geo.go` (also recorded in
+`static/hsk_aerial_2026.json`). Because the image was requested in EPSG:4326,
+pixel position is linear in lat/lon, so any coordinate maps onto it with plain
+interpolation. To change the area, re-fetch with a new `bbox` and update
+`mapBounds`, the `aspect-ratio` of `#floorplan` in `templates/index.html`, and
+the JSON sidecar:
+
+```
+https://kartta.hel.fi/ws/geoserver/avoindata/wms?service=WMS&version=1.3.0&request=GetMap&layers=avoindata:Ortoilmakuva_2026_5cm&styles=&crs=EPSG:4326&bbox=<south>,<west>,<north>,<east>&width=<px>&height=<px>&format=image/jpeg
+```
+
+Position estimation works in **metres** (a local flat grid from the map's
+top-left corner, `geo.go`), so RSSI-derived distances and gateway positions
+share a unit. Results are reported both as normalised map coordinates
+(`x`/`y`, `tri_x`/`tri_y`, `rob_x`/`rob_y`) for drawing and as lat/lon.
+
+The map shows three estimates side by side, for comparison:
+
+- **red dot** (`x`/`y`): RSSI-weighted centroid, Kalman-filtered.
+- **purple ring** (`tri_x`/`tri_y`): trilateration, plain EMA (`0.9·old + 0.1·new`).
+- **orange diamond** (`rob_x`/`rob_y`): trilateration through `robust.go`:
+  points in the sea snapped to land, outliers rejected, median of the last 5
+  points, then a One Euro filter.
+
+### Sea no-go zone
+
+`geodata/landmask.png` (1 px ≈ 1 m over the map) marks where an asset can be:
+land, quays, piers, pontoons and breakwaters. Open water is no-go. It's built
+by `tools/make_landmask.py` from the City of Helsinki's official sea-area
+layer (`avoindata:Maavesi_merialue`). That layer counts floating pontoons as
+sea, so they're carved back out using the aerial photo, and isolated bright
+patches out in the water (moored boats) are removed. The robust filter snaps
+a point in the water to the nearest land if it's within 30 m (`seaSnapMaxM`),
+drops it otherwise, and never displays a position in the water. Re-run the
+script after changing `mapBounds` or the photo.
 
 ## Endpoints
 
 - `POST /ingest` — G1-E payloads. Always answers 200 (parse errors are logged)
   so the gateway keeps sending.
 - `GET /api/assets[?q=substr]` — per asset: name, minor, sector, proximity
-  hint, smoothed RSSI, seconds since last seen, online flag. `q` is a
+  hint, smoothed RSSI, seconds since last seen, online flag, estimated
+  position (map coordinates and lat/lon). `q` is a
   case-insensitive substring filter on the name.
 - `GET /api/gateways` — each gateway's sector and last heartbeat, west to
   east (spot a dead gateway).
@@ -93,7 +129,11 @@ cutoff.
 
 | File | Concern |
 |---|---|
-| `registry.go` | fleet UUID, sector list (name, gateway, map geometry), minor→name map |
+| `registry.go` | fleet UUID, gateway list (name, MAC, lat/lon), minor→name map |
+| `geo.go` | map lat/lon box, lat/lon ↔ metres ↔ map conversions |
+| `robust.go` | robust trilateration filter: sea snap → outlier gate → median of 5 → One Euro |
+| `landmask.go` | sea no-go zone: loads `geodata/landmask.png`, snaps points to nearest land |
+| `tools/make_landmask.py` | regenerates the land mask (needs Pillow) |
 | `parser.go` | wire format structs, iBeacon AD-structure parser |
 | `tracker.go` | in-memory state + sector resolver (mutex-guarded) |
 | `server.go` | HTTP handlers, embedded templates/static |
