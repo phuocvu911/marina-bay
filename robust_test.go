@@ -124,8 +124,8 @@ func TestAssetsReportRobustPosition(t *testing.T) {
 		tr.Observe(1, gw, -65)
 	}
 	v := findAsset(t, tr, 1)
-	if !v.HasTrilateration || !v.HasRobust {
-		t.Fatalf("has_trilateration=%v has_robust=%v, want both true with 3 fresh gateways", v.HasTrilateration, v.HasRobust)
+	if !v.HasRobust || v.RobGateways != 3 {
+		t.Fatalf("has_robust=%v rob_gateways=%v, want a trilaterated position from 3 gateways", v.HasRobust, v.RobGateways)
 	}
 	if v.RobLat == 0 || v.RobLon == 0 {
 		t.Errorf("robust lat/lon = (%v,%v), want them filled in", v.RobLat, v.RobLon)

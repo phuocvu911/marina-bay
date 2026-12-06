@@ -8,8 +8,8 @@
   :root {
     --bg: #f4f6f8; --card: #ffffff; --ink: #1b2733; --muted: #62707d;
     --accent: #0b6e99; --online: #2e9e5b; --offline: #98a4ae;
-    --hit: #2e9e5b; --escape: #b7e4c7; --line: #cdd6dd; --asset-dot: #e2402c;
-    --tri-dot: #8e44ad; --rob-dot: #f39c12;
+    --escape: #b7e4c7; --line: #cdd6dd;
+    --rob-dot: #f39c12;
   }
   * { box-sizing: border-box; }
   body {
@@ -51,15 +51,6 @@
     display: flex; align-items: flex-start; justify-content: center;
     transition: background .18s ease;
   }
-  .sector.hit { background: rgba(46, 158, 91, .45); }
-  .sector .label {
-    font-size: .58rem; font-weight: 700; letter-spacing: .03em;
-    text-transform: uppercase; color: var(--muted); text-align: center;
-    line-height: 1.15; margin-top: 5px; padding: 2px 5px;
-    /* Sits over the photo, so it needs its own ground to stay legible. */
-    background: rgba(255, 255, 255, .84); border-radius: .25rem;
-  }
-  .sector.hit .label { color: var(--ink); }
 
   .gw {
     position: absolute; width: .55rem; height: .55rem; border-radius: 50%;
@@ -68,27 +59,17 @@
   }
   .gw.dead { background: var(--offline); }
 
-  #assetdots, #tridots, #robdots { position: absolute; inset: 0; pointer-events: none; }
-  .assetdot {
-    position: absolute; width: .7rem; height: .7rem; border-radius: 50%;
-    background: var(--asset-dot); transform: translate(-50%, -50%);
-    box-shadow: 0 0 0 2px var(--card), 0 0 0 4px rgba(226, 64, 44, .35);
-    transition: left .4s ease, top .4s ease;
-  }
-  .tridot {
-    position: absolute; width: .7rem; height: .7rem; border-radius: 50%;
-    background: transparent; border: 2px solid var(--tri-dot);
-    transform: translate(-50%, -50%); box-shadow: 0 0 0 1px var(--card);
+  #robdots { position: absolute; inset: 0; pointer-events: none; }
+  /* Diamond, so it stays distinguishable from the round gateway markers. */
+  .robdot {
+    position: absolute; width: .45rem; height: .45rem;
+    background: var(--rob-dot); transform: translate(-50%, -50%) rotate(45deg);
+    box-shadow: 0 0 0 1.5px var(--card);
     transition: left .4s ease, top .4s ease;
   }
 
-  /* Diamond, so it stays distinguishable from the round dots when they overlap. */
-  .robdot {
-    position: absolute; width: .65rem; height: .65rem;
-    background: var(--rob-dot); transform: translate(-50%, -50%) rotate(45deg);
-    box-shadow: 0 0 0 2px var(--card);
-    transition: left .4s ease, top .4s ease;
-  }
+  /* Offline asset: last known position. */
+  .robdot.held { opacity: .4; }
 
   .legend {
     display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center;
@@ -127,29 +108,20 @@
 
 
     <!-- One overlay box per sector, positioned from the normalised geometry in
-         registry.go. app.js only toggles .hit; nothing here depends on JS. -->
+         registry.go. Static outlines only; nothing here depends on JS. -->
     <div id="sectors">
       {{range .Zones}}
-      <div class="sector" data-zone="{{.Name}}" style="{{sectorStyle .}}">
-        <span class="label">{{.Name}}</span>
-      </div>
+      <div class="sector" data-zone="{{.Name}}" style="{{sectorStyle .}}"></div>
       {{end}}
     </div>
     {{range .Zones}}
     <div class="gw" data-gw="{{.MAC}}" style="{{gatewayStyle .}}" title="{{.Name}} gateway"></div>
     {{end}}
 
-    <!-- Per-asset position dots. Populated by app.js from /api/assets'
-         x/y/has_position fields (weighted-centroid estimate, tracker.go);
-         nothing here depends on server-rendered state. -->
-    <div id="assetdots"></div>
-
-    <!-- Per-asset trilaterate() dots (tri_x/tri_y/has_trilateration), shown
-         alongside assetdots for comparison against the weighted centroid. -->
-    <div id="tridots"></div>
-
-    <!-- The same trilateration through the robust filter (robust.go:
-         outlier gate, median, One Euro): rob_x/rob_y/has_robust. -->
+    <!-- Per-asset position: trilateration through the robust filter
+         (robust.go: sea snap, outlier gate, median, One Euro), from
+         /api/assets rob_x/rob_y/has_robust; drawn for every asset with a
+         position, faded when offline. Populated by app.js. -->
     <div id="robdots"></div>
   </div>
 
@@ -158,10 +130,8 @@
   <div class="legend">
     <span><i class="swatch" style="background: var(--accent)"></i>gateway</span>
     <span><i class="swatch" style="background: var(--offline)"></i>no heartbeat</span>
-    <span><i class="swatch" style="background: var(--hit)"></i>asset here</span>
-    <span><i class="swatch" style="background: var(--asset-dot)"></i>estimated position</span>
-    <span><i class="swatch" style="background: transparent; border: 2px solid var(--tri-dot)"></i>trilaterated (EMA)</span>
-    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>trilaterated (robust filter)</span>
+    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>asset position</span>
+    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85); opacity: .4"></i>faded = offline, last known position</span>
   </div>
 
   <div id="cards"></div>

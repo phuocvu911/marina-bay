@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// Robust trilateration filter: a three-stage alternative to the plain EMA on
-// the trilaterated position (updateTrilateration), shown as its own dot on
-// the map for comparison.
+// Robust position filter: the only position filter. Every raw position
+// (rawPosition in tracker.go: trilateration, or a 1-2 gateway fallback) goes
+// through these stages, and the result is the position shown on the map.
 //
 //  0. Sea no-go zone (landmask.go): a point in open water is snapped onto
 //     the nearest shore or pier, or dropped if it's far out to sea. Assets
@@ -146,8 +146,8 @@ func (f *robustTriFilter) update(x, y float64, now time.Time) {
 }
 
 // euroAlpha is the One Euro filter's smoothing factor for a low-pass cutoff
-// (Hz) at time step dt (s). It plays the same role as the 0.1 in the plain
-// EMA, but is computed per update.
+// (Hz) at time step dt (s). It's a plain EMA weight, but computed per update
+// from the time step.
 func euroAlpha(cutoffHz, dt float64) float64 {
 	tau := 1 / (2 * math.Pi * cutoffHz)
 	return 1 / (1 + tau/dt)

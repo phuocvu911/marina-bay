@@ -31,9 +31,10 @@ Both registries are hardcoded in `registry.go` — edit and redeploy.
   G1-E prints `AC:23:3F:C2:6F:B0` while the heartbeat sends `ac233fc26fb0`, so
   both are folded to the same key.
 - `Lat, Lon` — where the gateway is mounted, WGS84 decimal degrees (long-press
-  in a phone map app while standing at it). **The current values are
-  placeholders** picked off the aerial photo; replace them with measured ones.
-- `SectorM` (optional) — side of the square sector highlight around the
+  in a phone map app while standing at it). **Decimal degrees, not
+  degrees-minutes**: a reading of `N 60° 09.088'` is `60 + 9.088/60 =
+  60.151467`. Entering `60.09088` puts the gateway ~20 km off the map.
+- `SectorM` (optional) — side of the square sector outline around the
   gateway, metres. Defaults to 60.
 
 The map geometry (`X, Y, W, H, GwX, GwY`) is derived from `Lat/Lon` at
@@ -70,16 +71,30 @@ https://kartta.hel.fi/ws/geoserver/avoindata/wms?service=WMS&version=1.3.0&reque
 
 Position estimation works in **metres** (a local flat grid from the map's
 top-left corner, `geo.go`), so RSSI-derived distances and gateway positions
-share a unit. Results are reported both as normalised map coordinates
-(`x`/`y`, `tri_x`/`tri_y`, `rob_x`/`rob_y`) for drawing and as lat/lon.
+share a unit.
 
-The map shows three estimates side by side, for comparison:
+Each asset's position is a **raw position through the robust filter**
+(`robust.go`), drawn as an orange diamond and reported as `rob_x`/`rob_y`
+(normalised map coordinates) and `rob_lat`/`rob_lon`:
 
-- **red dot** (`x`/`y`): RSSI-weighted centroid, Kalman-filtered.
-- **purple ring** (`tri_x`/`tri_y`): trilateration, plain EMA (`0.9·old + 0.1·new`).
-- **orange diamond** (`rob_x`/`rob_y`): trilateration through `robust.go`:
-  points in the sea snapped to land, outliers rejected, median of the last 5
-  points, then a One Euro filter.
+1. **Raw position** (`rawPosition` in `tracker.go`), from every gateway that
+   heard the beacon in the last 15 s, each giving a distance from its
+   smoothed RSSI:
+   - **3+ gateways**: trilateration (least-squares fit of the circles).
+   - **2 gateways**: the point on the line between them, nearer the louder
+     one in proportion to the distances.
+   - **1 gateway**: that gateway's own position.
+
+   `rob_gateways` in the API says which case the latest point came from.
+2. **Robust filter**: points in the sea snapped to land (or dropped if far
+   out), outliers rejected, median of the last 5 points, then a One Euro
+   filter.
+
+Every asset that has been heard at least once is drawn. When it goes offline
+(30 s unheard) it stays at its last known position, **faded**.
+
+The only other smoothing is the per-gateway RSSI EMA (see Zone resolution
+below), which feeds both the distances and the sector choice.
 
 ### Sea no-go zone
 
@@ -103,9 +118,9 @@ script after changing `mapBounds` or the photo.
   case-insensitive substring filter on the name.
 - `GET /api/gateways` — each gateway's sector and last heartbeat, west to
   east (spot a dead gateway).
-- `GET /` — the UI: live search, asset cards, and the floor plan with the
-  sector holding each asset highlighted. Gateway markers dim when their
-  heartbeat stops. Polls every 2 s.
+- `GET /` — the UI: live search, asset cards, and the aerial map with each
+  asset's estimated position and every gateway's sector outlined. Gateway
+  markers dim when their heartbeat stops. Polls every 2 s.
 
 ## Zone resolution (tracker.go)
 
@@ -131,10 +146,11 @@ cutoff.
 |---|---|
 | `registry.go` | fleet UUID, gateway list (name, MAC, lat/lon), minor→name map |
 | `geo.go` | map lat/lon box, lat/lon ↔ metres ↔ map conversions |
-| `robust.go` | robust trilateration filter: sea snap → outlier gate → median of 5 → One Euro |
+| `robust.go` | position filter: sea snap → outlier gate → median of 5 → One Euro |
 | `landmask.go` | sea no-go zone: loads `geodata/landmask.png`, snaps points to nearest land |
 | `tools/make_landmask.py` | regenerates the land mask (needs Pillow) |
+| `simulation_test.go`, `tools/sim/` | filter simulation: `SIM_OUT=tools/sim/data.js go test -run TestSimulation .`, then open `tools/sim/index.html` |
 | `parser.go` | wire format structs, iBeacon AD-structure parser |
-| `tracker.go` | in-memory state + sector resolver (mutex-guarded) |
+| `tracker.go` | in-memory state, sector resolver, trilateration (mutex-guarded) |
 | `server.go` | HTTP handlers, embedded templates/static |
 | `main.go` | flags and wiring |

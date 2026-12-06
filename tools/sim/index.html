@@ -1,0 +1,370 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HSK tracker: filter simulation</title>
+<!-- Plays back simulation_test.go's output (data.js) over the aerial photo.
+     Regenerate the data with:
+       SIM_OUT=tools/sim/data.js go test -run TestSimulation .
+     then open this file directly in a browser; no server needed. -->
+<style>
+  .viz-root {
+    color-scheme: light;
+    --surface-1: #fcfcfb; --surface-2: #f1f0ec;
+    --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #8a8984;
+    --grid: #e4e3de; --axis: #c9c8c2;
+    --series-raw: #2a78d6; --series-rob: #eb6834;
+    --gw-0: #ecebe7; --gw-1: #d3d2cc; --gw-2: #aeada6; --gw-3: #807f78; --gw-4: #52514e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) .viz-root {
+      color-scheme: dark;
+      --surface-1: #1a1a19; --surface-2: #242423;
+      --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #8f8e86;
+      --grid: #2e2e2c; --axis: #45443f;
+      --series-raw: #3987e5; --series-rob: #d95926;
+      --gw-0: #2a2a28; --gw-1: #3d3d3a; --gw-2: #5a5a55; --gw-3: #86857e; --gw-4: #b9b8b0;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  .viz-root {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--surface-1); color: var(--text-primary);
+    max-width: 1180px; margin: 0 auto; padding: 1.2rem 1rem 3rem;
+  }
+  h1 { font-size: 1.3rem; margin: 0 0 .2rem; }
+  h2 { font-size: 1rem; margin: 1.6rem 0 .5rem; }
+  .sub { color: var(--text-secondary); margin: 0 0 1rem; }
+
+  .controls {
+    display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: center;
+    margin-bottom: .8rem;
+  }
+  .controls button, .controls select {
+    font: inherit; color: var(--text-primary); background: var(--surface-2);
+    border: 1px solid var(--axis); border-radius: .4rem; padding: .3rem .8rem; cursor: pointer;
+  }
+  .controls input[type=range] { flex: 1 1 260px; accent-color: var(--series-rob); }
+  .readout { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+  .readout b { color: var(--text-primary); font-weight: 600; }
+
+  .layout { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 1.2rem; }
+  @media (max-width: 860px) { .layout { grid-template-columns: 1fr; } }
+
+  .mapwrap { position: relative; border-radius: .6rem; overflow: hidden; background: #000; }
+  #map { display: block; width: 100%; height: auto; }
+
+  .legend { display: flex; flex-wrap: wrap; gap: .3rem 1rem; margin: .6rem 0 0; color: var(--text-secondary); font-size: .85rem; }
+  .legend span { display: inline-flex; align-items: center; gap: .4rem; }
+  .key { display: inline-block; width: 18px; height: 10px; }
+
+  .panel h3 { font-size: .9rem; margin: 0 0 .2rem; }
+  .panel .note { color: var(--text-secondary); font-size: .85rem; margin: 0 0 .4rem; }
+  #chart { display: block; width: 100%; height: auto; overflow: visible; }
+  #chart text { font: 11px system-ui, sans-serif; fill: var(--text-muted); }
+  #chart .lbl { fill: var(--text-secondary); font-weight: 600; }
+
+  .tip {
+    position: absolute; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+    border: 1px solid var(--axis); border-radius: .4rem; padding: .35rem .55rem;
+    font-size: .8rem; box-shadow: 0 2px 8px rgba(0,0,0,.15); white-space: nowrap;
+    font-variant-numeric: tabular-nums; z-index: 2;
+  }
+  .tip .sw { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: .35rem; }
+  .chartwrap { position: relative; }
+
+  table { border-collapse: collapse; width: 100%; font-size: .85rem; font-variant-numeric: tabular-nums; }
+  th, td { text-align: right; padding: .3rem .5rem; border-bottom: 1px solid var(--grid); }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--text-secondary); font-weight: 600; }
+  .findings li { margin: .3rem 0; }
+  .params { color: var(--text-secondary); font-size: .82rem; columns: 2; }
+  .params div { break-inside: avoid; }
+</style>
+</head>
+<body>
+<div class="viz-root">
+  <h1>Filter simulation</h1>
+  <p class="sub">A simulated beacon walks around the marina. Each gateway reports noisy RSSI, which goes
+    through the server's real code: RSSI EMA → raw position (3+ gateways trilaterated, 2 between them,
+    1 at the gateway) → robust filter. Circles around gateways are the distance the server reads from
+    each one's smoothed RSSI.</p>
+
+  <div class="controls">
+    <button id="play" aria-label="Play">▶ Play</button>
+    <select id="speed" aria-label="Playback speed">
+      <option value="1">1×</option><option value="4">4×</option>
+      <option value="10" selected>10×</option><option value="25">25×</option>
+    </select>
+    <input id="scrub" type="range" min="0" step="1" value="0" aria-label="Simulation time">
+    <span class="readout" id="readout"></span>
+  </div>
+
+  <div class="layout">
+    <div>
+      <div class="mapwrap"><svg id="map" role="img" aria-label="Aerial map with true, raw and filtered positions"></svg></div>
+      <div class="legend">
+        <span><svg width="18" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="var(--text-primary)" stroke-width="2" stroke-dasharray="4 3"/></svg>true route</span>
+        <span><svg width="14" height="14"><circle cx="7" cy="7" r="5" fill="none" stroke="var(--text-primary)" stroke-width="2"/></svg>true position</span>
+        <span><svg width="14" height="14"><circle cx="7" cy="7" r="4" fill="var(--series-raw)" stroke="#fff" stroke-width="1.5"/></svg>raw position (last 10 s)</span>
+        <span><svg width="14" height="14"><rect x="3" y="3" width="8" height="8" fill="var(--series-rob)" stroke="#fff" stroke-width="1.5" transform="rotate(45 7 7)"/></svg>robust filter (what the map shows)</span>
+        <span><svg width="14" height="14"><circle cx="7" cy="7" r="5.5" fill="none" stroke="var(--text-primary)" stroke-width="1" stroke-dasharray="2 2"/></svg>gateway's distance estimate</span>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h3>Position error over time (metres from the true position)</h3>
+      <p class="note">Click or drag on the chart to jump. The grey strip shows how many gateways fed the raw point.</p>
+      <div class="chartwrap" id="chartwrap">
+        <svg id="chart" viewBox="0 0 520 300" role="img" aria-label="Error of raw and filtered positions over time"></svg>
+      </div>
+      <div class="legend">
+        <span><i class="key" style="background: var(--series-raw); height: 2px"></i>raw position</span>
+        <span><i class="key" style="background: var(--series-rob); height: 2px"></i>robust filter</span>
+        <span><i class="key" style="background: var(--gw-1)"></i>1</span>
+        <span><i class="key" style="background: var(--gw-2)"></i>2</span>
+        <span><i class="key" style="background: var(--gw-3)"></i>3</span>
+        <span><i class="key" style="background: var(--gw-4)"></i>4 gateways</span>
+      </div>
+
+      <h3 style="margin-top:1.2rem">Error by leg (metres)</h3>
+      <table id="stats"></table>
+    </div>
+  </div>
+
+  <h2>What the simulation shows</h2>
+  <ul class="findings" id="findings"></ul>
+
+  <h2>Simulation settings</h2>
+  <div class="params" id="params"></div>
+</div>
+
+<script src="data.js"></script>
+<script>
+(function () {
+  "use strict";
+  const D = window.SIM;
+  if (!D) {
+    document.querySelector(".sub").textContent =
+      "data.js missing: run SIM_OUT=tools/sim/data.js go test -run TestSimulation . first.";
+    return;
+  }
+  const F = D.frames, R = D.raw, G = D.gateways;
+  const IMG_W = 2112, IMG_H = 3022; // static/hsk_aerial_2026.jpg
+  const PX_PER_M = IMG_W / D.map_w_m;
+  const dur = F[F.length - 1].t;
+  const css = (v) => getComputedStyle(document.querySelector(".viz-root")).getPropertyValue(v).trim();
+  const svgNS = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs, parent) => {
+    const e = document.createElementNS(svgNS, tag);
+    for (const k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.append(e);
+    return e;
+  };
+  // Server's own path-loss model (tracker.go), to draw each gateway's
+  // distance estimate from its smoothed RSSI.
+  const rssiToM = (r) => Math.pow(10, (-59 - r) / 25);
+
+  // ---------- map ----------
+  const map = document.getElementById("map");
+  const px = (nx) => nx * IMG_W, py = (ny) => ny * IMG_H;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const p of G.concat(F.map((f) => ({ x: f.tx, y: f.ty })))) {
+    x0 = Math.min(x0, p.x); y0 = Math.min(y0, p.y); x1 = Math.max(x1, p.x); y1 = Math.max(y1, p.y);
+  }
+  const pad = 45 * PX_PER_M;
+  const vb = [px(x0) - pad, py(y0) - pad, px(x1) - px(x0) + 2 * pad, py(y1) - py(y0) + 2 * pad];
+  map.setAttribute("viewBox", vb.join(" "));
+  const u = vb[2] / 600; // one "screen-ish" unit, so strokes scale with the crop
+
+  el("image", { href: "../../static/hsk_aerial_2026.jpg", x: 0, y: 0, width: IMG_W, height: IMG_H }, map);
+
+  const route = F.map((f) => px(f.tx).toFixed(1) + "," + py(f.ty).toFixed(1)).join(" ");
+  el("polyline", { points: route, fill: "none", stroke: "#000", "stroke-opacity": .35, "stroke-width": 4 * u }, map);
+  el("polyline", { points: route, fill: "none", stroke: "#fff", "stroke-width": 2 * u, "stroke-dasharray": `${6 * u} ${5 * u}` }, map);
+
+  const ringLayer = el("g", {}, map);
+  const rings = G.map(() => el("circle", { fill: "none", stroke: "#fff", "stroke-width": 1.2 * u, "stroke-dasharray": `${4 * u} ${4 * u}`, "stroke-opacity": .9 }, ringLayer));
+  for (const g of G) {
+    el("circle", { cx: px(g.x), cy: py(g.y), r: 5 * u, fill: "#0b6e99", stroke: "#fff", "stroke-width": 2 * u }, map);
+    const t = el("text", { x: px(g.x) + 8 * u, y: py(g.y) - 7 * u, "font-size": 12 * u, "font-family": "system-ui, sans-serif", "font-weight": 600, fill: "#fff", stroke: "#000", "stroke-width": 3 * u, "paint-order": "stroke" }, map);
+    t.textContent = g.name;
+  }
+
+  const robTrail = el("polyline", { fill: "none", stroke: css("--series-rob"), "stroke-width": 2.5 * u, "stroke-linejoin": "round", "stroke-opacity": .9 }, map);
+  const rawLayer = el("g", {}, map);
+  const trueDot = el("circle", { r: 7 * u, fill: "none", stroke: "#fff", "stroke-width": 3 * u }, map);
+  const robDot = el("rect", { width: 11 * u, height: 11 * u, fill: css("--series-rob"), stroke: "#fff", "stroke-width": 2 * u }, map);
+
+  // ---------- chart ----------
+  const chart = document.getElementById("chart");
+  const CW = 520, CH = 300, ML = 34, MR = 10, MT = 10, STRIP = 14, MB = 40;
+  const plotH = CH - MT - MB - STRIP - 8;
+  const maxErr = Math.max(20, Math.ceil(Math.max(...F.map((f) => Math.max(f.er, f.ef))) / 10) * 10);
+  const cx = (t) => ML + (t / dur) * (CW - ML - MR);
+  const cy = (e) => MT + plotH - (Math.min(e, maxErr) / maxErr) * plotH;
+  const step = maxErr > 60 ? 20 : 10;
+  for (let e = 0; e <= maxErr; e += step) {
+    el("line", { x1: ML, x2: CW - MR, y1: cy(e), y2: cy(e), stroke: css(e === 0 ? "--axis" : "--grid"), "stroke-width": 1 }, chart);
+    el("text", { x: ML - 6, y: cy(e) + 4, "text-anchor": "end" }, chart).textContent = e;
+  }
+  const stripY = MT + plotH + 8;
+  for (let i = 0; i < F.length; i++) {
+    const t0 = F[i].t, t1 = i + 1 < F.length ? F[i + 1].t : dur;
+    const n = F[i].hr ? Math.min(F[i].n, 4) : 0;
+    el("rect", { x: cx(t0), y: stripY, width: Math.max(cx(t1) - cx(t0), .5) + .3, height: STRIP, fill: css("--gw-" + n) }, chart);
+  }
+  for (let t = 0; t <= dur; t += 30) {
+    el("text", { x: cx(t), y: stripY + STRIP + 14, "text-anchor": "middle" }, chart).textContent = t + " s";
+  }
+  el("text", { x: ML, y: CH - 4, class: "lbl" }, chart).textContent = "time";
+  const line = (key, has, color) => {
+    let d = "", pen = false;
+    for (const f of F) {
+      if (!f[has]) { pen = false; continue; }
+      d += (pen ? "L" : "M") + cx(f.t).toFixed(1) + "," + cy(f[key]).toFixed(1);
+      pen = true;
+    }
+    el("path", { d, fill: "none", stroke: color, "stroke-width": 2, "stroke-linejoin": "round" }, chart);
+  };
+  line("er", "hr", css("--series-raw"));
+  line("ef", "hf", css("--series-rob"));
+  const cursor = el("line", { y1: MT, y2: stripY + STRIP, stroke: css("--text-primary"), "stroke-width": 1, "stroke-opacity": .6 }, chart);
+  const hitArea = el("rect", { x: ML, y: 0, width: CW - ML - MR, height: CH, fill: "transparent", style: "cursor: crosshair" }, chart);
+
+  // ---------- playback ----------
+  const scrub = document.getElementById("scrub");
+  const readout = document.getElementById("readout");
+  const playBtn = document.getElementById("play");
+  const speedSel = document.getElementById("speed");
+  scrub.max = F.length - 1;
+  let idx = 0, playing = false, last = 0, simT = 0;
+
+  function frameAt(t) {
+    let lo = 0, hi = F.length - 1;
+    while (lo < hi) { const m = (lo + hi + 1) >> 1; if (F[m].t <= t) lo = m; else hi = m - 1; }
+    return lo;
+  }
+
+  function draw(i) {
+    idx = i;
+    const f = F[i];
+    scrub.value = i;
+    trueDot.setAttribute("cx", px(f.tx)); trueDot.setAttribute("cy", py(f.ty));
+
+    f.rssi.forEach((r, k) => {
+      const g = G[k], c = rings[k];
+      if (!r) { c.setAttribute("r", 0); return; }
+      c.setAttribute("cx", px(g.x)); c.setAttribute("cy", py(g.y));
+      c.setAttribute("r", rssiToM(r) * PX_PER_M);
+    });
+
+    rawLayer.textContent = "";
+    for (const p of R) {
+      if (p.t > f.t) break;
+      const age = f.t - p.t;
+      if (age > 10) continue;
+      el("circle", { cx: px(p.x), cy: py(p.y), r: 4 * u, fill: css("--series-raw"), stroke: "#fff", "stroke-width": 1.2 * u, "fill-opacity": 1 - age / 12, "stroke-opacity": 1 - age / 12 }, rawLayer);
+    }
+
+    const pts = [];
+    for (let k = 0; k <= i; k++) if (F[k].hf) pts.push(px(F[k].fx).toFixed(1) + "," + py(F[k].fy).toFixed(1));
+    robTrail.setAttribute("points", pts.join(" "));
+    if (f.hf) {
+      robDot.setAttribute("visibility", "visible");
+      const s = 11 * u;
+      robDot.setAttribute("x", px(f.fx) - s / 2); robDot.setAttribute("y", py(f.fy) - s / 2);
+      robDot.setAttribute("transform", `rotate(45 ${px(f.fx)} ${py(f.fy)})`);
+    } else robDot.setAttribute("visibility", "hidden");
+
+    cursor.setAttribute("x1", cx(f.t)); cursor.setAttribute("x2", cx(f.t));
+    const nTxt = f.hr ? f.n + (f.n === 1 ? " gateway" : " gateways") : "no gateway";
+    readout.innerHTML = `<b>${f.t.toFixed(1)} s</b> · ${f.phase} · raw from ${nTxt} · error raw <b>${f.hr ? f.er.toFixed(1) + " m" : "–"}</b>, filtered <b>${f.hf ? f.ef.toFixed(1) + " m" : "–"}</b>`;
+  }
+
+  function tick(ts) {
+    if (!playing) return;
+    const dt = last ? (ts - last) / 1000 : 0;
+    last = ts;
+    simT += dt * Number(speedSel.value);
+    if (simT >= dur) { simT = dur; setPlaying(false); }
+    draw(frameAt(simT));
+    requestAnimationFrame(tick);
+  }
+  function setPlaying(p) {
+    playing = p;
+    playBtn.textContent = p ? "❚❚ Pause" : "▶ Play";
+    playBtn.setAttribute("aria-label", p ? "Pause" : "Play");
+    if (p) {
+      if (simT >= dur) simT = 0;
+      last = 0; requestAnimationFrame(tick);
+    }
+  }
+  playBtn.addEventListener("click", () => setPlaying(!playing));
+  scrub.addEventListener("input", () => { simT = F[+scrub.value].t; draw(+scrub.value); });
+
+  // Chart hover tooltip + click/drag to seek.
+  const wrap = document.getElementById("chartwrap");
+  const tip = document.createElement("div");
+  tip.className = "tip"; tip.hidden = true; wrap.append(tip);
+  function chartT(ev) {
+    const r = chart.getBoundingClientRect();
+    const x = (ev.clientX - r.left) / r.width * CW;
+    return Math.max(0, Math.min(dur, (x - ML) / (CW - ML - MR) * dur));
+  }
+  let dragging = false;
+  hitArea.addEventListener("pointerdown", (ev) => { dragging = true; hitArea.setPointerCapture(ev.pointerId); simT = chartT(ev); draw(frameAt(simT)); });
+  hitArea.addEventListener("pointerup", () => { dragging = false; });
+  hitArea.addEventListener("pointermove", (ev) => {
+    const t = chartT(ev), f = F[frameAt(t)];
+    if (dragging) { simT = t; draw(frameAt(t)); }
+    const r = chart.getBoundingClientRect(), wr = wrap.getBoundingClientRect();
+    tip.hidden = false;
+    tip.innerHTML = `<div><b>${f.t.toFixed(1)} s</b> · ${f.hr ? f.n : 0} gw</div>` +
+      `<div><span class="sw" style="background:${css("--series-raw")}"></span>raw ${f.hr ? f.er.toFixed(1) + " m" : "–"}</div>` +
+      `<div><span class="sw" style="background:${css("--series-rob")}"></span>filtered ${f.hf ? f.ef.toFixed(1) + " m" : "–"}</div>`;
+    let left = ev.clientX - wr.left + 12;
+    if (left + 150 > wr.width) left = ev.clientX - wr.left - 150;
+    tip.style.left = left + "px";
+    tip.style.top = (cy(Math.max(f.er, f.ef)) / CH * r.height - 10) + "px";
+  });
+  hitArea.addEventListener("pointerleave", () => { tip.hidden = true; });
+
+  // ---------- stats table ----------
+  const pct = (a, q) => { if (!a.length) return NaN; const s = a.slice().sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(q * s.length))]; };
+  const fmt = (v) => isNaN(v) ? "–" : v.toFixed(1);
+  const legs = [...new Set(F.map((f) => f.phase))];
+  let html = "<tr><th>Leg</th><th>raw median</th><th>filtered median</th><th>raw worst</th><th>filtered worst</th></tr>";
+  const row = (name, fs) => {
+    const er = fs.filter((f) => f.hr).map((f) => f.er), ef = fs.filter((f) => f.hf).map((f) => f.ef);
+    return `<tr><td>${name}</td><td>${fmt(pct(er, .5))}</td><td>${fmt(pct(ef, .5))}</td><td>${fmt(Math.max(...er))}</td><td>${fmt(Math.max(...ef))}</td></tr>`;
+  };
+  for (const l of legs) html += row(l, F.filter((f) => f.phase === l));
+  html += row("<b>whole run</b>", F);
+  document.getElementById("stats").innerHTML = html;
+
+  // ---------- findings & params ----------
+  const allEr = F.filter((f) => f.hr).map((f) => f.er), allEf = F.filter((f) => f.hf).map((f) => f.ef);
+  const wr = Math.max(...allEr), wf = Math.max(...allEf), mr = pct(allEr, .5), mf = pct(allEf, .5);
+  const findings = [
+    wr > wf * 1.3
+      ? `The robust filter removes the wild points: worst error ${fmt(wr)} m raw vs ${fmt(wf)} m filtered.`
+      : `In this run there were no wild points for the robust filter to remove (worst error ${fmt(wr)} m raw vs ${fmt(wf)} m filtered); its outlier gate only helps when single readings jump far off.`,
+    `It doesn't reduce the typical error (median ${fmt(mr)} m raw vs ${fmt(mf)} m filtered). Most of the error here is a steady offset, not random jitter, and a median or smoother can't remove an offset.`,
+    "The offset comes from three things: (1) the RSSI EMA is very slow (α = " + D.params["RSSI EMA alpha"] + ", about 20 s to settle), so positions lag behind while walking; (2) three of the four gateways stand almost in a straight east–west line, so the solver can't tell well how far north or south of that line the beacon is; (3) far gateways drop out or hold old readings for up to 15 s, and with 1–2 gateways the point is pulled onto a gateway or the line between two.",
+    "Watch the dashed circles: when they don't meet at the true position, no filter can put the marker there. The circles are wrong because of RSSI noise and because the real radio doesn't match the server's path-loss model.",
+  ];
+  document.getElementById("findings").innerHTML = findings.map((s) => "<li>" + s + "</li>").join("");
+  document.getElementById("params").innerHTML = Object.entries(D.params)
+    .map(([k, v]) => `<div>${k}: <b>${v}</b></div>`).join("");
+
+  // #t=120 opens the playback at 120 s.
+  const m = location.hash.match(/t=([\d.]+)/);
+  simT = m ? Math.min(dur, parseFloat(m[1])) : 0;
+  draw(frameAt(simT));
+})();
+</script>
+</body>
+</html>

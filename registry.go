@@ -59,18 +59,18 @@ const defaultSectorM = 60.0
 
 // zones is one entry per gateway.
 //
-// TODO: Lat/Lon below are PLACEHOLDERS, picked by eye off the aerial photo
-// so the map has something sensible to show. Replace each with the gateway's
-// real GPS position once it's measured on site.
+// Lat/Lon are measured on site. They must be DECIMAL degrees: the on-site
+// readings were degrees + decimal minutes (e.g. N 60° 09.088'), converted as
+// deg + min/60. The original readings are kept in the comments.
 var zones = []Zone{
 	// Gateway 1.
-	{Name: "zoomedgrid2", MAC: "AC:23:3F:C2:6F:B0", Lat: 60.15245, Lon: 24.89276},
-	// Gateway 2.
-	{Name: "zoomedgrid3", MAC: "AC:23:3F:C2:6F:AD", Lat: 60.15194, Lon: 24.89300},
-	// Gateway 4.
-	{Name: "raceoffice", MAC: "AC:23:3F:C2:70:D4", Lat: 60.15119, Lon: 24.89180},
+	{Name: "aallonmurtaja", MAC: "AC:23:3F:C2:6F:B0", Lat: 60.1509377, Lon: 24.8916296},
+	// Gateway 2. ETRS-TM35FIN (EPSG:3067) N 6670097.738, E 383005.467
+	{Name: "kalastus", MAC: "AC:23:3F:C2:6F:AD", Lat: 60.151030, Lon: 24.892634},
+	// Gateway 4. N 60° 09.060', E 24° 53.523'
+	{Name: "clubhouse etela", MAC: "AC:23:3F:C2:70:D4", Lat: 60.151000, Lon: 24.892050},
 	// Gateway 3.
-	{Name: "clubhouse", MAC: "AC:23:3F:C2:6F:B8", Lat: 60.15164, Lon: 24.89147},
+	{Name: "clubhouse pohjoinen", MAC: "AC:23:3F:C2:6F:B8", Lat: 60.1505584, Lon: 24.8919440},
 }
 
 // deriveGeometry fills in a zone's map geometry from its Lat/Lon.
@@ -126,6 +126,8 @@ var assets = map[uint16]string{
 	1: "cradle",
 	2: "trolley",
 	3: "bucket",
+	4: "nappi",
+	5: "nappikakkonen",
 }
 
 func assetName(minor uint16) string {

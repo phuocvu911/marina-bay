@@ -49,9 +49,20 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /ingest", s.handleIngest)
 	mux.HandleFunc("GET /api/assets", s.handleAssets)
 	mux.HandleFunc("GET /api/gateways", s.handleGateways)
-	mux.Handle("GET /static/", http.FileServer(http.FS(uiFS)))
-	mux.HandleFunc("GET /{$}", s.handleIndex)
+	mux.Handle("GET /static/", noCache(http.FileServer(http.FS(uiFS))))
+	mux.Handle("GET /{$}", noCache(http.HandlerFunc(s.handleIndex)))
 	return mux
+}
+
+// noCache makes browsers revalidate the UI on every load. The files are
+// embedded, so they carry no modification time and the server sends no
+// Last-Modified; without this, a browser may keep serving a stale app.js or
+// page from its heuristic cache after a redeploy.
+func noCache(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		h.ServeHTTP(w, r)
+	})
 }
 
 // HTTPServer wraps the routes in a server with timeouts. http.ListenAndServe

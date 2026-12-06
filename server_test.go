@@ -122,8 +122,8 @@ func TestIngestRegisteredBeaconTracked(t *testing.T) {
 
 	for _, v := range getAssets(t, ts, "") {
 		if v.Minor == 1 {
-			if v.Name != "cradle" || v.Zone != "zoomedgrid2" || !v.Online {
-				t.Errorf("cradle view = %+v, want online in zoomedgrid2", v)
+			if v.Name != "cradle" || v.Zone != "aallonmurtaja" || !v.Online {
+				t.Errorf("cradle view = %+v, want online in aallonmurtaja", v)
 			}
 			return
 		}
