@@ -47,6 +47,59 @@ func findAsset(t *testing.T, tr *Tracker, minor uint16) AssetView {
 	return AssetView{}
 }
 
+// Zone resolution and position estimation smooth the same raw RSSI with
+// opposite intent, so each (asset, gateway) reading carries two EMAs. These
+// three tests guard that split: collapsing it back onto a single alpha, or
+// wiring a consumer to the wrong field, fails here rather than quietly
+// degrading one of the two features.
+
+func TestPositionEMAIsHeavierThanZoneEMA(t *testing.T) {
+	if posEMAAlpha >= zoneEMAAlpha {
+		t.Fatalf("posEMAAlpha = %v, zoneEMAAlpha = %v: position needs the heavier smoothing of the two",
+			posEMAAlpha, zoneEMAAlpha)
+	}
+}
+
+func TestObserveKeepsBothEMAsIndependently(t *testing.T) {
+	tr, _ := newTestTracker()
+	tr.Observe(1, gwA, -80)
+	tr.Observe(1, gwA, -40) // a 40 dB step: the asset was just picked up
+
+	r := tr.tracks[1].readings[gwA]
+	wantZone := zoneEMAAlpha*-40 + (1-zoneEMAAlpha)*-80
+	wantPos := posEMAAlpha*-40 + (1-posEMAAlpha)*-80
+	if !approxEqualTol(r.zoneEMA, wantZone, 1e-9) {
+		t.Errorf("zoneEMA = %v, want %v", r.zoneEMA, wantZone)
+	}
+	if !approxEqualTol(r.posEMA, wantPos, 1e-9) {
+		t.Errorf("posEMA = %v, want %v", r.posEMA, wantPos)
+	}
+	// The property the two alphas exist for, independent of their values: one
+	// step moves the zone EMA much further than the position EMA.
+	if math.Abs(r.zoneEMA+80) <= math.Abs(r.posEMA+80) {
+		t.Errorf("one step moved zoneEMA %.1f dB and posEMA %.1f dB; the zone EMA has to react faster",
+			math.Abs(r.zoneEMA+80), math.Abs(r.posEMA+80))
+	}
+}
+
+// Distances must come from posEMA. Reading zoneEMA here would feed
+// trilateration a barely-smoothed RSSI and put metres of noise into every fix.
+func TestFreshAnchorsMeasureDistanceFromPositionEMA(t *testing.T) {
+	now := time.Now()
+	pts := freshAnchors(map[string]*reading{
+		gwA: {zoneEMA: -40, posEMA: -80, lastSeen: now},
+	}, now)
+
+	if len(pts) != 1 {
+		t.Fatalf("got %d anchors, want 1", len(pts))
+	}
+	want := rssiToDistance(-80)
+	if !approxEqualTol(pts[0].d, want, 1e-9) {
+		t.Errorf("anchor distance = %.1f m, want %.1f m from posEMA (zoneEMA would give %.1f m)",
+			pts[0].d, want, rssiToDistance(-40))
+	}
+}
+
 func TestEMASmoothing(t *testing.T) {
 	tr, _ := newTestTracker()
 	tr.Observe(1, gwA, -60)
@@ -192,9 +245,9 @@ func TestTrilaterateRecoversKnownPoint(t *testing.T) {
 		return math.Hypot(wantX-gx, wantY-gy)
 	}
 	readings := map[string]*reading{
-		gwA: {ema: distanceToRSSI(dist(gwA)), lastSeen: now},
-		gwC: {ema: distanceToRSSI(dist(gwC)), lastSeen: now},
-		gwB: {ema: distanceToRSSI(dist(gwB)), lastSeen: now},
+		gwA: {posEMA: distanceToRSSI(dist(gwA)), lastSeen: now},
+		gwC: {posEMA: distanceToRSSI(dist(gwC)), lastSeen: now},
+		gwB: {posEMA: distanceToRSSI(dist(gwB)), lastSeen: now},
 	}
 	x, y, ok := trilaterate(readings, now)
 	if !ok {
@@ -209,8 +262,8 @@ func TestTrilaterateRecoversKnownPoint(t *testing.T) {
 func TestTrilaterateNeedsAtLeastThreeAnchors(t *testing.T) {
 	now := time.Now()
 	readings := map[string]*reading{
-		gwA: {ema: -60, lastSeen: now},
-		gwB: {ema: -60, lastSeen: now},
+		gwA: {posEMA: -60, lastSeen: now},
+		gwB: {posEMA: -60, lastSeen: now},
 	}
 	if _, _, ok := trilaterate(readings, now); ok {
 		t.Error("ok = true with only 2 fresh anchors, want false (linearized system is a line, not a point)")
@@ -220,9 +273,9 @@ func TestTrilaterateNeedsAtLeastThreeAnchors(t *testing.T) {
 func TestTrilaterateIgnoresStaleReadings(t *testing.T) {
 	now := time.Now()
 	readings := map[string]*reading{
-		gwA: {ema: -60, lastSeen: now.Add(-16 * time.Second)}, // outside posFreshWindow
-		gwB: {ema: -60, lastSeen: now},
-		gwC: {ema: -60, lastSeen: now},
+		gwA: {posEMA: -60, lastSeen: now.Add(-16 * time.Second)}, // outside posFreshWindow
+		gwB: {posEMA: -60, lastSeen: now},
+		gwC: {posEMA: -60, lastSeen: now},
 	}
 	// Only 2 of the 3 readings are fresh, so this is really the 2-anchor case.
 	if _, _, ok := trilaterate(readings, now); ok {
@@ -250,9 +303,9 @@ func TestTrilaterateCollinearAnchorsFail(t *testing.T) {
 	})
 
 	readings := map[string]*reading{
-		"faketri1": {ema: -50, lastSeen: now},
-		"faketri2": {ema: -55, lastSeen: now},
-		"faketri3": {ema: -60, lastSeen: now},
+		"faketri1": {posEMA: -50, lastSeen: now},
+		"faketri2": {posEMA: -55, lastSeen: now},
+		"faketri3": {posEMA: -60, lastSeen: now},
 	}
 	if _, _, ok := trilaterate(readings, now); ok {
 		t.Error("ok = true with collinear anchors, want false (system is singular)")
@@ -315,7 +368,7 @@ func TestZonesDerivedGeometryOnMap(t *testing.T) {
 
 func TestRawPositionOneGatewayIsTheGateway(t *testing.T) {
 	now := time.Now()
-	x, y, n, ok := rawPosition(map[string]*reading{gwA: {ema: -70, lastSeen: now}}, now)
+	x, y, n, ok := rawPosition(map[string]*reading{gwA: {posEMA: -70, lastSeen: now}}, now)
 	ax, ay := gwM(gwA)
 	if !ok || n != 1 || !approxEqual(x, ax) || !approxEqual(y, ay) {
 		t.Errorf("rawPosition = (%v,%v,n=%v,ok=%v), want gwA's own position (%v,%v), n=1", x, y, n, ok, ax, ay)
@@ -325,8 +378,8 @@ func TestRawPositionOneGatewayIsTheGateway(t *testing.T) {
 func TestRawPositionTwoGatewaysSitsNearerTheLouder(t *testing.T) {
 	now := time.Now()
 	readings := map[string]*reading{
-		gwA: {ema: -60, lastSeen: now},
-		gwB: {ema: -75, lastSeen: now},
+		gwA: {posEMA: -60, lastSeen: now},
+		gwB: {posEMA: -75, lastSeen: now},
 	}
 	x, y, n, ok := rawPosition(readings, now)
 	if !ok || n != 2 {
@@ -346,7 +399,7 @@ func TestRawPositionTwoGatewaysSitsNearerTheLouder(t *testing.T) {
 
 func TestRawPositionNoGatewaysHasNoPosition(t *testing.T) {
 	now := time.Now()
-	stale := map[string]*reading{gwA: {ema: -60, lastSeen: now.Add(-posFreshWindow - time.Second)}}
+	stale := map[string]*reading{gwA: {posEMA: -60, lastSeen: now.Add(-posFreshWindow - time.Second)}}
 	if _, _, _, ok := rawPosition(stale, now); ok {
 		t.Error("ok = true with only a stale reading, want false")
 	}

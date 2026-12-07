@@ -10,10 +10,17 @@ import (
 
 // Zone resolution: loudest-gateway-wins over smoothed RSSI, with hysteresis.
 const (
-	emaAlpha    = 0.05             // ema = 0.3*new + 0.7*old
-	freshWindow = 5 * time.Second  // readings older than this don't compete
-	staleAfter  = 30 * time.Second // asset unheard for this long = offline
-	hysteresis  = 4.0              // dBm a challenger must win by to take over
+	// zoneEMAAlpha smooths the RSSI that zone resolution compares, and has to
+	// stay responsive: a challenger has the hysteresis margin below to clear,
+	// and an asset is called offline after staleAfter, so an EMA that crawls
+	// leaves a zone that never flips before the asset falls silent.
+	//
+	// Position estimation wants the exact opposite and has its own, far
+	// heavier posEMAAlpha. One alpha cannot serve both.
+	zoneEMAAlpha = 0.3              // ema = 0.3*new + 0.7*old
+	freshWindow  = 5 * time.Second  // readings older than this don't compete
+	staleAfter   = 30 * time.Second // asset unheard for this long = offline
+	hysteresis   = 4.0              // dBm a challenger must win by to take over
 )
 
 // Proximity hint thresholds on the winning EMA.
@@ -38,6 +45,15 @@ const (
 	txPowerRef   = -59.0 // Minew i3 factory RSSI at 1 m; recalibrate per beacon if needed
 	pathLossN    = 2.5   // path-loss exponent; marina docks are partially obstructed
 	minDistanceM = 0.1   // floor on estimated distance (currently unused, see rssiToDistance)
+
+	// posEMAAlpha smooths the RSSI that feeds rssiToDistance, and is
+	// deliberately much heavier than zoneEMAAlpha. The path-loss model turns
+	// every dB of noise into metres of error, and the robust filter
+	// downstream can only reject a bad point — it cannot recover a distance
+	// that was wrong on the way in. A zone decision only needs to know which
+	// gateway is loudest; a distance needs to know how loud, which takes far
+	// more samples to settle.
+	posEMAAlpha = 0.05
 )
 
 // rssiToDistance converts a smoothed RSSI reading to an estimated distance in
@@ -98,7 +114,7 @@ func freshAnchors(readings map[string]*reading, now time.Time) []anchor {
 		if z == nil {
 			continue // reading from a MAC not in the registry
 		}
-		pts = append(pts, anchor{z.xM, z.yM, rssiToDistance(r.ema)})
+		pts = append(pts, anchor{z.xM, z.yM, rssiToDistance(r.posEMA)})
 	}
 	sort.Slice(pts, func(i, j int) bool { return pts[i].d < pts[j].d })
 	return pts
@@ -162,9 +178,12 @@ func rawPosition(readings map[string]*reading, now time.Time) (x, y float64, n i
 	return a.x + t*(b.x-a.x), a.y + t*(b.y-a.y), 2, true
 }
 
-// reading is the smoothed signal for one (asset, gateway) pair.
+// reading is the smoothed signal for one (asset, gateway) pair: two EMAs over
+// the same raw RSSI, because the two consumers want opposite things from it.
+// See zoneEMAAlpha and posEMAAlpha.
 type reading struct {
-	ema      float64
+	zoneEMA  float64 // responsive; drives zone resolution and the API's rssi
+	posEMA   float64 // heavily smoothed; drives rssiToDistance
 	lastSeen time.Time
 }
 
@@ -228,9 +247,10 @@ func (t *Tracker) Observe(minor uint16, gatewayMAC string, rssi int) {
 		// First reading, or the old EMA is too stale to blend with — the
 		// asset may have physically moved since. Start over from the raw
 		// value rather than dragging in minutes-old signal.
-		a.readings[gatewayMAC] = &reading{ema: float64(rssi), lastSeen: now}
+		a.readings[gatewayMAC] = &reading{zoneEMA: float64(rssi), posEMA: float64(rssi), lastSeen: now}
 	} else {
-		r.ema = emaAlpha*float64(rssi) + (1-emaAlpha)*r.ema
+		r.zoneEMA = zoneEMAAlpha*float64(rssi) + (1-zoneEMAAlpha)*r.zoneEMA
+		r.posEMA = posEMAAlpha*float64(rssi) + (1-posEMAAlpha)*r.posEMA
 		r.lastSeen = now
 	}
 	a.lastSeen = now
@@ -251,14 +271,14 @@ func (a *assetTrack) resolveZone(now time.Time) {
 		if gw == a.zoneGW || now.Sub(r.lastSeen) > freshWindow {
 			continue
 		}
-		if r.ema > bestEMA {
-			bestGW, bestEMA = gw, r.ema
+		if r.zoneEMA > bestEMA {
+			bestGW, bestEMA = gw, r.zoneEMA
 		}
 	}
 	if bestGW == "" {
 		return // no fresh challenger; keep current zone (staleness is handled at read time)
 	}
-	if !curFresh || bestEMA >= cur.ema+hysteresis {
+	if !curFresh || bestEMA >= cur.zoneEMA+hysteresis {
 		a.zoneGW = bestGW
 	}
 }
@@ -328,9 +348,9 @@ func (t *Tracker) Assets() []AssetView {
 		// Report what we have instead.
 		if r := a.readings[a.zoneGW]; r != nil {
 			v.Zone = zoneName(a.zoneGW)
-			v.RSSI = int(math.Round(r.ema))
+			v.RSSI = int(math.Round(r.zoneEMA))
 			if v.Online {
-				v.Proximity = proximityHint(r.ema)
+				v.Proximity = proximityHint(r.zoneEMA)
 			}
 		}
 		if r := &a.robust; r.ok {

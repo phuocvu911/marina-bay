@@ -136,7 +136,7 @@ func TestSimulation(t *testing.T) {
 			"missed reports":    "25%",
 			"report rate":       "1 per second per gateway",
 			"walking speed":     "1.2 m/s",
-			"RSSI EMA alpha":    jsonFloat(emaAlpha),
+			"RSSI EMA alpha":    jsonFloat(posEMAAlpha),
 			"fresh window (s)":  jsonFloat(posFreshWindow.Seconds()),
 			"robust median":     jsonFloat(robustMedianN),
 			"gate slack (m)":    jsonFloat(gateSlackM),
@@ -188,7 +188,7 @@ func TestSimulation(t *testing.T) {
 			for _, z := range zones {
 				r := a.readings[z.MAC]
 				if r != nil && now.Sub(r.lastSeen) <= posFreshWindow {
-					f.Hearing = append(f.Hearing, int(math.Round(r.ema)))
+					f.Hearing = append(f.Hearing, int(math.Round(r.posEMA)))
 				} else {
 					f.Hearing = append(f.Hearing, 0)
 				}
