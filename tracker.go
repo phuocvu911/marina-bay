@@ -127,9 +127,10 @@ func solveAnchors(pts []anchor) (x, y float64, ok bool) {
 	return x, y, true
 }
 
-// rawPosition is the unfiltered position fed into the robust filter, using
-// as many gateways as have heard the beacon within posFreshWindow, so an asset
-// always gets a position, however few gateways hear it. n is how many
+// rawPosition is the unfiltered position, using as many gateways as have
+// heard the beacon within posFreshWindow. Only n >= minPosGateways points are
+// fed to the robust filter (updatePosition); the 1-2 gateway fallbacks below
+// are still computed so callers can see what they would be. n is how many
 // gateways the point came from:
 //
 //   - 3+: trilaterate.
@@ -176,21 +177,36 @@ type assetTrack struct {
 
 	// How many gateways the latest raw position came from (see rawPosition).
 	posGateways int
+	// When the robust filter last took a trilaterated (3+ gateway) point:
+	// the time of the last live position.
+	posAt time.Time
 
 	// Gate + median + One Euro filtered trilateration; see robust.go.
 	robust robustTriFilter
 }
 
-// updatePosition feeds a fresh rawPosition() into the robust filter. It runs
-// per sighting (not per API read), so the filtering doesn't depend on how
-// often the UI polls.
+// minPosGateways is how many gateways must hear an asset (within
+// posFreshWindow) for it to get a position at all. Below this the raw point
+// is only a guess (on a gateway, or on the line between two), so it is
+// neither fed to the robust filter nor drawn.
+const minPosGateways = 3
+
+// updatePosition feeds a fresh rawPosition() into the robust filter, but only
+// a real trilateration (minPosGateways or more). It runs per sighting (not
+// per API read), so the filtering doesn't depend on how often the UI polls.
 func (a *assetTrack) updatePosition(now time.Time) {
 	x, y, n, ok := rawPosition(a.readings, now)
 	if !ok {
-		return
+		n = 0
 	}
 	a.posGateways = n
+	if n < minPosGateways {
+		return
+	}
 	a.robust.update(x, y, now)
+	if a.robust.ok {
+		a.posAt = now
+	}
 }
 
 // Tracker holds all in-memory state: per-asset signal readings and gateway
@@ -199,6 +215,7 @@ type Tracker struct {
 	mu         sync.RWMutex
 	tracks     map[uint16]*assetTrack
 	heartbeats map[string]time.Time // gateway MAC -> last heartbeat
+	log        beaconLog            // last logWindow of sightings; see beaconlog.go
 	now        func() time.Time     // injectable clock for tests
 }
 
@@ -237,6 +254,7 @@ func (t *Tracker) Observe(minor uint16, gatewayMAC string, rssi int) {
 
 	a.resolveZone(now)
 	a.updatePosition(now)
+	t.logSighting(a, gatewayMAC, rssi, now)
 }
 
 // resolveZone picks the owning gateway. The current owner keeps the asset
@@ -281,15 +299,21 @@ type AssetView struct {
 	LastSeen     time.Time `json:"last_seen"`     // zero if never seen
 	Online       bool      `json:"online"`
 
-	// RobGateways: how many gateways the latest raw position came from: 3+
-	// trilaterated, 2 between two gateways, 1 at the gateway itself.
+	// RobGateways: how many gateways hear the asset right now (within
+	// posFreshWindow).
 	RobGateways int `json:"rob_gateways"`
 
-	// RobX/RobY: rawPosition through the robust filter in robust.go
+	// RobLive: minPosGateways or more gateways hear the asset right now, so
+	// RobX/RobY is its current position. False with HasRobust true: fewer
+	// gateways hear it (or it's offline), and RobX/RobY is the previous
+	// known position, from RobAt. Drawn faded in the UI.
+	RobLive bool      `json:"rob_live"`
+	RobAt   time.Time `json:"rob_at"` // time of the last live position; zero if none
+
+	// RobX/RobY: trilateration through the robust filter in robust.go
 	// (sea snap, outlier gate, median, One Euro), normalised 0..1 over the
-	// map image; RobLat/RobLon the same as WGS84. Set for every asset that
-	// has ever been placed, online or not (then it's the last known
-	// position). Meaningless unless HasRobust.
+	// map image; RobLat/RobLon the same as WGS84. Set (HasRobust) once the
+	// asset has had a live position, and kept until the server restarts.
 	RobX      float64 `json:"rob_x"`
 	RobY      float64 `json:"rob_y"`
 	RobLat    float64 `json:"rob_lat"`
@@ -333,12 +357,20 @@ func (t *Tracker) Assets() []AssetView {
 				v.Proximity = proximityHint(r.ema)
 			}
 		}
+		// Live while minPosGateways or more gateways hear the asset right
+		// now. With fewer (or offline), the last live position stays as
+		// the previous known location, flagged not live.
+		n := len(freshAnchors(a.readings, now))
+		v.RobGateways = n
 		if r := &a.robust; r.ok {
 			x, y := r.position()
 			v.RobX, v.RobY = metresToMap(x, y)
 			v.RobLat, v.RobLon = metresToLatLon(x, y)
-			v.RobGateways = a.posGateways
+			v.RobAt = a.posAt
 			v.HasRobust = true
+			if n >= minPosGateways && v.Online {
+				_, _, v.RobLive = trilaterate(a.readings, now)
+			}
 		}
 		views[minor] = v
 	}

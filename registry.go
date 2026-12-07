@@ -63,8 +63,8 @@ const defaultSectorM = 60.0
 // readings were degrees + decimal minutes (e.g. N 60° 09.088'), converted as
 // deg + min/60. The original readings are kept in the comments.
 var zones = []Zone{
-	// Gateway 1.
-	{Name: "aallonmurtaja", MAC: "AC:23:3F:C2:6F:B0", Lat: 60.1509377, Lon: 24.8916296},
+	// Gateway 1. Blue marker in static/newspots.jpg.
+	{Name: "aallonmurtaja", MAC: "AC:23:3F:C2:6F:B0", Lat: 60.150675, Lon: 24.891808},
 	// Gateway 2. Red marker in static/newspots.jpg.
 	{Name: "kalastus", MAC: "AC:23:3F:C2:6F:AD", Lat: 60.150668, Lon: 24.892601},
 	// Gateway 4. N 60° 09.060', E 24° 53.523'

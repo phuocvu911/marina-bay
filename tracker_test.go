@@ -352,21 +352,54 @@ func TestRawPositionNoGatewaysHasNoPosition(t *testing.T) {
 	}
 }
 
-// An asset heard by a single gateway is still drawn, and stays on the map
-// (as its last known position) after it goes offline.
-func TestAssetAlwaysHasPositionOnceSeen(t *testing.T) {
+// An asset gets a live position only while 3+ gateways hear it. Before its
+// first 3-gateway fix it has none; after one, dropping below 3 gateways (or
+// going offline) keeps that position as the previous known location, not
+// live.
+func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 	tr, now := newTestTracker()
-	tr.Observe(1, gwA, -70)
-	v := findAsset(t, tr, 1)
-	if !v.HasRobust || v.RobGateways != 1 {
-		t.Fatalf("one gateway: has_robust=%v rob_gateways=%v, want a position from 1 gateway", v.HasRobust, v.RobGateways)
-	}
-	wantX, wantY := v.RobX, v.RobY
+	step := func() { *now = now.Add(100 * time.Millisecond) }
 
+	tr.Observe(1, gwA, -65)
+	step()
+	tr.Observe(1, gwB, -65)
+	if v := findAsset(t, tr, 1); v.HasRobust || v.RobLive || v.RobGateways != 2 {
+		t.Errorf("2 gateways, never 3: has=%v live=%v gateways=%d, want no position", v.HasRobust, v.RobLive, v.RobGateways)
+	}
+	if tr.tracks[1].robust.ok {
+		t.Error("robust filter was fed a 1-2 gateway point, want only trilaterated points")
+	}
+
+	step()
+	tr.Observe(1, gwC, -65)
+	live := findAsset(t, tr, 1)
+	if !live.HasRobust || !live.RobLive || live.RobGateways != 3 || !live.RobAt.Equal(*now) {
+		t.Fatalf("3 gateways: has=%v live=%v gateways=%d at=%v, want a live position at %v",
+			live.HasRobust, live.RobLive, live.RobGateways, live.RobAt, *now)
+	}
+	fixAt := *now
+
+	// Only gwA keeps hearing it; gwB and gwC age out.
+	*now = now.Add(posFreshWindow + time.Second)
+	tr.Observe(1, gwA, -65)
+	v := findAsset(t, tr, 1)
+	if !v.HasRobust || v.RobLive || v.RobGateways != 1 || !approxEqual(v.RobX, live.RobX) || !approxEqual(v.RobY, live.RobY) || !v.RobAt.Equal(fixAt) {
+		t.Errorf("back to 1 gateway: has=%v live=%v at (%v,%v) from %v, want the previous position (%v,%v) from %v, not live",
+			v.HasRobust, v.RobLive, v.RobX, v.RobY, v.RobAt, live.RobX, live.RobY, fixAt)
+	}
+
+	// Offline: still the previous known location.
 	*now = now.Add(staleAfter + time.Minute)
-	v = findAsset(t, tr, 1)
-	if v.Online || !v.HasRobust || !approxEqual(v.RobX, wantX) || !approxEqual(v.RobY, wantY) {
-		t.Errorf("offline: online=%v has_robust=%v at (%v,%v), want last known (%v,%v) still reported",
-			v.Online, v.HasRobust, v.RobX, v.RobY, wantX, wantY)
+	if v := findAsset(t, tr, 1); v.Online || !v.HasRobust || v.RobLive || !approxEqual(v.RobX, live.RobX) {
+		t.Errorf("offline: online=%v has=%v live=%v x=%v, want previous position %v kept", v.Online, v.HasRobust, v.RobLive, v.RobX, live.RobX)
+	}
+
+	// 3 gateways again: live.
+	for _, gw := range []string{gwA, gwB, gwC} {
+		step()
+		tr.Observe(1, gw, -65)
+	}
+	if v := findAsset(t, tr, 1); !v.RobLive || !v.RobAt.Equal(*now) {
+		t.Errorf("3 gateways again: live=%v at=%v, want live at %v", v.RobLive, v.RobAt, *now)
 	}
 }
