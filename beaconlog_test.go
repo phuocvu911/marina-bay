@@ -11,7 +11,9 @@ import (
 
 func TestLogRecordsSightings(t *testing.T) {
 	tr, now := newTestTracker()
-	tr.Observe(1, gwA, -60)
+	ax, ay := gwM(gwA)
+	pointX, pointY := ax+1.1, ay
+	tr.Observe(1, gwA, rssiForMapPoint(pointX, pointY, gwA))
 	*now = now.Add(time.Second)
 	tr.Observe(2, gwB, -70)
 
@@ -29,9 +31,9 @@ func TestLogRecordsSightings(t *testing.T) {
 	}
 	// With a third gateway, the sighting carries a position.
 	*now = now.Add(100 * time.Millisecond)
-	tr.Observe(1, gwB, -62)
+	tr.Observe(1, gwB, rssiForMapPoint(pointX, pointY, gwB))
 	*now = now.Add(100 * time.Millisecond)
-	tr.Observe(1, gwC, -64)
+	tr.Observe(1, gwC, rssiForMapPoint(pointX, pointY, gwC))
 	if last := tr.Log(1); !last[len(last)-1].HasPos || last[len(last)-1].PosGateways != 3 {
 		t.Errorf("3rd gateway entry = %+v, want a position from 3 gateways", last[len(last)-1])
 	}

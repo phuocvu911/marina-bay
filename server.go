@@ -143,7 +143,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		if assetName(b.Minor) == "" {
 			continue // fleet beacon, but not in the asset registry — don't track it
 		}
-		s.tracker.Observe(b.Minor, gatewayMAC, e.RSSI)
+		s.tracker.ObserveAt(b.Minor, gatewayMAC, e.RSSI, float64(b.TxPower), observationTime(e.Timestamp, time.Now()))
 		if s.verbose {
 			log.Printf("sighting: minor=%d (%s) rssi=%d via %s", b.Minor, assetName(b.Minor), e.RSSI, gatewayMAC)
 		}
@@ -188,7 +188,7 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	cw := csv.NewWriter(w)
-	cw.Write([]string{"time_utc", "minor", "asset", "gateway", "gateway_mac", "rssi", "ema", "dist_m", "zone", "pos_gateways", "lat", "lon"})
+	cw.Write([]string{"time_utc", "minor", "asset", "gateway", "gateway_mac", "rssi", "ema", "dist_m", "zone", "pos_gateways", "lat", "lon", "observed_at_utc", "rssi_at_1m", "path_loss_n"})
 	for _, e := range entries {
 		lat, lon, n := "", "", ""
 		if e.HasPos {
@@ -202,7 +202,8 @@ func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
 			strconv.Itoa(e.RSSI),
 			strconv.FormatFloat(e.EMA, 'f', 1, 64),
 			strconv.FormatFloat(e.DistM, 'f', 1, 64),
-			e.Zone, n, lat, lon,
+			e.Zone, n, lat, lon, e.ObservedAt.UTC().Format("2006-01-02T15:04:05.000Z"),
+			strconv.FormatFloat(e.RSSIAt1m, 'f', 1, 64), strconv.FormatFloat(e.PathLossN, 'f', 2, 64),
 		})
 	}
 	cw.Flush()

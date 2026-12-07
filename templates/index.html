@@ -121,8 +121,9 @@
 
     <!-- Per-asset position: trilateration through the robust filter
          (robust.go: sea snap, outlier gate, median, One Euro), from
-         /api/assets rob_x/rob_y/has_robust; live while 3+ gateways hear the
-         asset, otherwise the previous known location, faded. Populated by app.js. -->
+         /api/assets rob_x/rob_y/has_robust; live only with synchronized,
+         quality-checked 3+ gateway readings, otherwise the previous known
+         location is faded. Populated by app.js. -->
     <div id="robdots"></div>
   </div>
 
@@ -131,7 +132,7 @@
   <div class="legend">
     <span><i class="swatch" style="background: var(--accent)"></i>gateway</span>
     <span><i class="swatch" style="background: var(--offline)"></i>no heartbeat</span>
-    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>asset position (3+ gateways)</span>
+    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>quality-checked asset position</span>
     <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85); opacity: .4"></i>faded = previous known location</span>
   </div>
 

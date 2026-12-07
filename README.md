@@ -77,21 +77,43 @@ Each asset's position is a **raw position through the robust filter**
 (`robust.go`), drawn as an orange diamond and reported as `rob_x`/`rob_y`
 (normalised map coordinates) and `rob_lat`/`rob_lon`:
 
-1. **Trilateration** (`rawPosition` in `tracker.go`), from every gateway that
-   heard the beacon in the last 15 s, each giving a distance from its
-   smoothed RSSI; least squares finds the best-fitting point.
+1. **Trilateration** (`rawPosition` in `tracker.go`), from at least three
+   gateways that heard the beacon recently **and within three seconds of one
+   another**. A weighted nonlinear least-squares solve fits the actual range
+   circles; it does not privilege a reference gateway.
 2. **Robust filter**: points in the sea snapped to land (or dropped if far
    out), outliers rejected, median of the last 5 points, then a One Euro
    filter.
 
 An asset's position is **live only while 3 or more gateways hear it**
-(`minPosGateways`); only those points are fed to the filter. With fewer, or
-when the asset goes offline, the last live position stays on the map
-**faded**, as the previous known location, until the server restarts. An
-asset that has never had 3 gateways has no marker. In the API: `rob_live`
-(current vs previous known), `rob_at` (time of the last live position) and
-`rob_gateways` (how many gateways hear it now, also "Gateways hearing" on
-`/log`).
+(`minPosGateways`), their samples are synchronized, and the solve passes both
+the geometry and range-residual gates. The API reports `rob_hdop`,
+`rob_residual_m`, and `rob_snap_m`; lower is better. A non-zero snap means the
+land mask moved the displayed point, so treat it as a warning rather than a
+precision improvement. With fewer gateways, a stale solve, or a rejected
+quality check, the last live position stays **faded** as a previous known
+location. An asset that has never had a passing 3-gateway fix has no marker.
+
+### Radio calibration
+
+RSSI is not a distance sensor until it has been surveyed at this marina. The
+server starts with the iBeacon's advertised `TxPower` (or `-59 dBm`) and a
+default path-loss exponent of `2.5`; these are fallbacks, not site truth.
+
+1. Put one beacon at surveyed points around each gateway, including 1 m and
+   the distances at which tracking is expected to work.
+2. Keep it still for at least a minute per point and download `/api/log` as
+   CSV. It records raw RSSI, EMA, gateway measurement time, the reference RSSI
+   and path-loss exponent used for every row.
+3. Set a beacon's surveyed 1 m reading in `assetRadio`, and set each
+   gateway's `RSSIOffsetDB` and `PathLossN` in `zones` (`registry.go`). Leave
+   a value zero until it is measured; zero retains the safe default.
+4. Repeat the same route and inspect `rob_residual_m` and `rob_hdop`. Improve
+   anchor placement—not filtering—when HDOP is consistently high.
+
+The current four anchors are physically close together, so no software can
+produce a reliable position far outside their coverage. Add anchors around the
+intended tracking area before treating a map pin as an operational location.
 
 The only other smoothing is the per-gateway RSSI EMA (see Zone resolution
 below), which feeds both the distances and the sector choice.
@@ -120,8 +142,8 @@ script after changing `mapBounds` or the photo.
   with a summary per asset and gateway (sightings, RSSI min/avg/max, smoothed
   RSSI, estimated distance) and the raw sightings, newest first.
 - `GET /api/log[?minor=N][&format=csv]` — the same log as JSON, or as a CSV
-  download. Kept in memory only (`beaconlog.go`), so it's empty after a
-  restart.
+  download, including gateway measurement time and radio-model parameters.
+  Kept in memory only (`beaconlog.go`), so it's empty after a restart.
 - `GET /api/gateways` — each gateway's sector and last heartbeat, west to
   east (spot a dead gateway).
 - `GET /` — the UI: live search, asset cards, and the aerial map with each

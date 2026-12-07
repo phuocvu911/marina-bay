@@ -38,6 +38,14 @@
       new Date(iso).toLocaleString();
   }
 
+  function qualityText(a) {
+    const bits = [a.rob_gateways + " synchronized gateways"];
+    if (Number.isFinite(a.rob_residual_m)) bits.push("residual " + a.rob_residual_m.toFixed(1) + " m");
+    if (Number.isFinite(a.rob_hdop)) bits.push("HDOP " + a.rob_hdop.toFixed(1));
+    if (a.rob_snap_m > 0.5) bits.push("land snap " + a.rob_snap_m.toFixed(1) + " m");
+    return bits.join(", ");
+  }
+
   function renderDotLayer(assets, els, layer, className, onlineKey, xKey, yKey, labelSuffix) {
     const seen = new Set();
     for (const a of assets) {
@@ -57,7 +65,7 @@
       el.style.top = (a[yKey] * 100).toFixed(2) + "%";
       el.classList.toggle("held", !a.rob_live);
       el.title = a.name + labelSuffix + (a.rob_live
-        ? " (" + a.rob_gateways + " gateways)"
+        ? " (" + qualityText(a) + ")"
         : " (previous known location, " + sinceText(a.rob_at) + ")");
     }
     for (const [minor, el] of els) {
@@ -98,6 +106,9 @@
       meta.className = "meta";
       const bits = [agoText(a)];
       if (a.online && a.proximity) bits.push(a.proximity + " (" + a.rssi + " dBm)");
+      if (a.has_robust) {
+        bits.push(a.rob_live ? "position: " + qualityText(a) : "position: previous known");
+      }
       meta.textContent = bits.join(" · ");
 
       card.append(top, meta);

@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/base64"
 	"testing"
+	"time"
 )
 
 // Real advertising payload captured from a Minew i3.
@@ -49,5 +50,17 @@ func TestParseIBeaconTruncatedPayload(t *testing.T) {
 		if _, ok := parseIBeacon(adv[:cut]); ok {
 			t.Errorf("truncated payload (%d bytes) should not parse", cut)
 		}
+	}
+}
+
+func TestObservationTimeAcceptsMillisecondClockAndRejectsBadClock(t *testing.T) {
+	receipt := time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC)
+	observed := receipt.Add(-time.Second)
+	if got := observationTime(observed.UnixMilli(), receipt); !got.Equal(observed) {
+		t.Errorf("milliseconds = %v, want %v", got, observed)
+	}
+	bad := receipt.Add(-maxGatewayClockDrift - time.Second)
+	if got := observationTime(bad.UnixMilli(), receipt); !got.Equal(receipt) {
+		t.Errorf("bad clock = %v, want receipt time %v", got, receipt)
 	}
 }

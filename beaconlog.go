@@ -17,7 +17,8 @@ const logWindow = 5 * time.Minute
 // LogEntry is one sighting, with the tracker's state right after it was
 // processed.
 type LogEntry struct {
-	Time       time.Time `json:"time"`
+	Time       time.Time `json:"time"`        // server receipt time
+	ObservedAt time.Time `json:"observed_at"` // gateway time when verified, else receipt time
 	Minor      uint16    `json:"minor"`
 	Asset      string    `json:"asset"`
 	Gateway    string    `json:"gateway"`     // zone name, or the MAC if unregistered
@@ -25,6 +26,8 @@ type LogEntry struct {
 	RSSI       int       `json:"rssi"`        // raw, as the gateway reported it
 	EMA        float64   `json:"ema"`         // this gateway's smoothed RSSI after this sighting
 	DistM      float64   `json:"dist_m"`      // distance the server reads from EMA (rssiToDistance)
+	RSSIAt1m   float64   `json:"rssi_at_1m"`  // reference used for this conversion
+	PathLossN  float64   `json:"path_loss_n"` // exponent used for this conversion
 	Zone       string    `json:"zone"`        // sector the asset is resolved to after this sighting
 
 	// Position after this sighting: how many gateways heard the asset, and
@@ -82,11 +85,15 @@ func (t *Tracker) logSighting(a *assetTrack, gatewayMAC string, rssi int, now ti
 		e.Gateway = z.Name
 	}
 	if r := a.readings[gatewayMAC]; r != nil {
+		e.ObservedAt = r.sampleAt
 		e.EMA = math.Round(r.ema*10) / 10
-		e.DistM = math.Round(rssiToDistance(r.ema)*10) / 10
+		rssi, ref, exponent := calibratedRSSI(gatewayZone[gatewayMAC], r)
+		e.RSSIAt1m = ref
+		e.PathLossN = exponent
+		e.DistM = math.Round(rssiToDistanceModel(rssi, ref, exponent)*10) / 10
 	}
 	e.PosGateways = a.posGateways
-	if a.robust.ok && a.posGateways >= minPosGateways {
+	if a.robust.ok && a.posGateways >= minPosGateways && a.posAt.Equal(now) {
 		x, y := a.robust.position()
 		e.Lat, e.Lon = metresToLatLon(x, y)
 		e.HasPos = true

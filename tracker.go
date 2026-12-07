@@ -10,7 +10,7 @@ import (
 
 // Zone resolution: loudest-gateway-wins over smoothed RSSI, with hysteresis.
 const (
-	emaAlpha    = 0.05             // ema = 0.3*new + 0.7*old
+	emaAlpha    = 0.3              // ema = 0.3*new + 0.7*old
 	freshWindow = 5 * time.Second  // readings older than this don't compete
 	staleAfter  = 30 * time.Second // asset unheard for this long = offline
 	hysteresis  = 4.0              // dBm a challenger must win by to take over
@@ -22,8 +22,9 @@ const (
 	nearbyRSSI    = -75.0
 )
 
-// Position estimation: rawPosition (trilateration, or a fallback with fewer
-// than 3 gateways) fed into the robust filter in robust.go.
+// Position estimation: only a time-coherent, quality-checked trilateration is
+// fed into the robust filter in robust.go. rawPosition retains the 1-2 gateway
+// fallbacks solely for diagnostics and simulations; it is never a map pin.
 const (
 	// posFreshWindow is deliberately wider than freshWindow (zone
 	// resolution's window). Gateways don't all report on the same second, so
@@ -32,22 +33,44 @@ const (
 	// touching freshWindow, which still governs zone-flip hysteresis) lets a
 	// beacon heard by 3 gateways over a staggered few seconds be solved.
 	posFreshWindow = 15 * time.Second
+	// maxAnchorSkew is the maximum time difference between samples used in a
+	// single solve. A wide freshness window lets gateways report at different
+	// moments, but a moving asset must not be triangulated from readings made
+	// many seconds apart.
+	maxAnchorSkew = 3 * time.Second
+
+	// A range-only solution with poor geometry is numerically valid but not
+	// useful. HDOP is dimensionless; lower is better. The residual is the RMS
+	// disagreement between the solved ranges and the RSSI-derived ranges.
+	maxPositionHDOP      = 6.0
+	maxPositionResidualM = 20.0
+	// Gateway timestamps are accepted only when their clock is plausibly close
+	// to this server. Otherwise ObserveAt uses receipt time for safe fallback.
+	maxGatewayClockDrift = 2 * time.Minute
 )
 
 const (
-	txPowerRef   = -59.0 // Minew i3 factory RSSI at 1 m; recalibrate per beacon if needed
-	pathLossN    = 2.5   // path-loss exponent; marina docks are partially obstructed
-	minDistanceM = 0.1   // floor on estimated distance (currently unused, see rssiToDistance)
+	txPowerRef   = -59.0 // Minew i3 factory RSSI at 1 m; overridden by the packet/config when available
+	pathLossN    = 2.5   // default path-loss exponent; configure per gateway after surveying
+	minDistanceM = 0.1   // floor on estimated distance
 )
 
 // rssiToDistance converts a smoothed RSSI reading to an estimated distance in
 // metres via the log-distance path-loss model.
 func rssiToDistance(rssiEMA float64) float64 {
-	d := math.Pow(10, (txPowerRef-rssiEMA)/(10*pathLossN))
-	// if d < minDistanceM {
-	// 	d = minDistanceM
-	// }
-	return d
+	return rssiToDistanceModel(rssiEMA, txPowerRef, pathLossN)
+}
+
+// rssiToDistanceModel is the log-distance path-loss model with an explicit
+// calibrated reference and exponent. RSSIAt1m is the beacon's advertised or
+// surveyed RSSI at one metre; rssi is adjusted for any gateway offset before
+// calling this function.
+func rssiToDistanceModel(rssi, rssiAt1m, exponent float64) float64 {
+	if exponent <= 0 {
+		exponent = pathLossN
+	}
+	d := math.Pow(10, (rssiAt1m-rssi)/(10*exponent))
+	return math.Max(d, minDistanceM)
 }
 
 // trilaterate solves the beacon's position from distances: each fresh
@@ -79,17 +102,38 @@ func trilaterate(readings map[string]*reading, now time.Time) (x, y float64, ok 
 	if len(pts) < 3 {
 		return 0, 0, false
 	}
-	return solveAnchors(pts)
+	e, ok := solvePosition(pts)
+	return e.x, e.y, ok
 }
 
 // anchor is one gateway that heard the beacon recently: its position and the
 // RSSI-derived distance to the beacon, in map metres.
 type anchor struct{ x, y, d float64 }
 
-// freshAnchors returns every registered gateway with a reading inside
-// posFreshWindow, nearest (loudest) first.
+// positionEstimate carries the diagnostic quality of one nonlinear range
+// solve. The estimate is only shown live when usable() is true.
+type positionEstimate struct {
+	x, y      float64
+	residualM float64
+	hdop      float64
+}
+
+func (e positionEstimate) usable() bool {
+	return e.hdop <= maxPositionHDOP && e.residualM <= maxPositionResidualM
+}
+
+// freshAnchors returns registered gateways whose reports are both recent and
+// mutually time-coherent. lastSeen is server receipt time (for liveness); the
+// optional sampleAt is the gateway's reported measurement time. We start from
+// the newest sample and exclude older reports beyond maxAnchorSkew so a moving
+// beacon is never solved from a 15-second-wide time slice.
 func freshAnchors(readings map[string]*reading, now time.Time) []anchor {
-	var pts []anchor
+	type candidate struct {
+		anchor
+		sampleAt time.Time
+	}
+	var candidates []candidate
+	latest := time.Time{}
 	for gw, r := range readings {
 		if now.Sub(r.lastSeen) > posFreshWindow {
 			continue
@@ -98,33 +142,121 @@ func freshAnchors(readings map[string]*reading, now time.Time) []anchor {
 		if z == nil {
 			continue // reading from a MAC not in the registry
 		}
-		pts = append(pts, anchor{z.xM, z.yM, rssiToDistance(r.ema)})
+		sampleAt := r.sampleAt
+		if sampleAt.IsZero() {
+			sampleAt = r.lastSeen
+		}
+		if sampleAt.After(latest) {
+			latest = sampleAt
+		}
+		candidates = append(candidates, candidate{
+			anchor:   anchor{z.xM, z.yM, calibratedDistance(z, r)},
+			sampleAt: sampleAt,
+		})
 	}
-	sort.Slice(pts, func(i, j int) bool { return pts[i].d < pts[j].d })
+	pts := make([]anchor, 0, len(candidates))
+	for _, c := range candidates {
+		if latest.Sub(c.sampleAt) <= maxAnchorSkew {
+			pts = append(pts, c.anchor)
+		}
+	}
+	// A deterministic order prevents tiny map-iteration differences from
+	// affecting the nonlinear iterations; unlike the old solver, no anchor is
+	// privileged as a reference.
+	sort.Slice(pts, func(i, j int) bool {
+		if pts[i].x == pts[j].x {
+			return pts[i].y < pts[j].y
+		}
+		return pts[i].x < pts[j].x
+	})
 	return pts
 }
 
-// solveAnchors is trilaterate's least-squares solve over 3+ anchors.
+// solveAnchors preserves the small test-facing API while the estimator uses
+// solvePosition's quality information.
 func solveAnchors(pts []anchor) (x, y float64, ok bool) {
-	ref := pts[0]
-	var sumAA, sumAB, sumBB, sumAC, sumBC float64
-	for _, p := range pts[1:] {
-		a := 2 * (p.x - ref.x)
-		b := 2 * (p.y - ref.y)
-		c := (ref.d*ref.d - p.d*p.d) - (ref.x*ref.x - p.x*p.x) - (ref.y*ref.y - p.y*p.y)
-		sumAA += a * a
-		sumAB += a * b
-		sumBB += b * b
-		sumAC += a * c
-		sumBC += b * c
+	e, ok := solvePosition(pts)
+	return e.x, e.y, ok
+}
+
+// solvePosition minimizes actual circle residuals with weighted Gauss-Newton,
+// rather than subtracting one arbitrarily chosen circle. RSSI noise is roughly
+// proportional to range, hence the 1/d² weight. This avoids the old
+// reference-anchor jump and reports residual/geometry so callers can reject a
+// mathematically solvable but untrustworthy point.
+func solvePosition(pts []anchor) (positionEstimate, bool) {
+	if len(pts) < minPosGateways {
+		return positionEstimate{}, false
 	}
-	det := sumAA*sumBB - sumAB*sumAB
-	if math.Abs(det) < 1e-9 {
-		return 0, 0, false // anchors too close to collinear to solve
+
+	var x, y float64
+	for _, p := range pts {
+		x += p.x
+		y += p.y
 	}
-	x = (sumAC*sumBB - sumBC*sumAB) / det
-	y = (sumAA*sumBC - sumAB*sumAC) / det
-	return x, y, true
+	x /= float64(len(pts))
+	y /= float64(len(pts))
+
+	for iter := 0; iter < 20; iter++ {
+		var hxx, hxy, hyy, gx, gy float64
+		for _, p := range pts {
+			dx, dy := x-p.x, y-p.y
+			rangeM := math.Hypot(dx, dy)
+			if rangeM < minDistanceM {
+				continue // derivative is undefined at an anchor; other anchors constrain it
+			}
+			ux, uy := dx/rangeM, dy/rangeM
+			residual := rangeM - p.d
+			w := 1 / math.Pow(math.Max(p.d, 1), 2)
+			hxx += w * ux * ux
+			hxy += w * ux * uy
+			hyy += w * uy * uy
+			gx += w * ux * residual
+			gy += w * uy * residual
+		}
+		det := hxx*hyy - hxy*hxy
+		if math.Abs(det) < 1e-12 {
+			return positionEstimate{}, false
+		}
+		dx := (hyy*gx - hxy*gy) / det
+		dy := (hxx*gy - hxy*gx) / det
+		x -= dx
+		y -= dy
+		if math.Hypot(dx, dy) < 1e-4 {
+			break
+		}
+	}
+
+	var sumSq, hxx, hxy, hyy float64
+	for _, p := range pts {
+		dx, dy := x-p.x, y-p.y
+		rangeM := math.Hypot(dx, dy)
+		residual := rangeM - p.d
+		sumSq += residual * residual
+		if rangeM >= minDistanceM {
+			ux, uy := dx/rangeM, dy/rangeM
+			hxx += ux * ux
+			hxy += ux * uy
+			hyy += uy * uy
+		}
+	}
+	det := hxx*hyy - hxy*hxy
+	if det <= 1e-12 {
+		return positionEstimate{}, false
+	}
+	trace := hxx + hyy
+	disc := math.Sqrt(math.Max(trace*trace-4*det, 0))
+	lambdaMin := (trace - disc) / 2
+	if lambdaMin <= 1e-12 {
+		return positionEstimate{}, false
+	}
+	hdop := math.Sqrt(trace / det)
+	return positionEstimate{
+		x:         x,
+		y:         y,
+		residualM: math.Sqrt(sumSq / float64(len(pts))),
+		hdop:      hdop,
+	}, true
 }
 
 // rawPosition is the unfiltered position, using as many gateways as have
@@ -165,8 +297,10 @@ func rawPosition(readings map[string]*reading, now time.Time) (x, y float64, n i
 
 // reading is the smoothed signal for one (asset, gateway) pair.
 type reading struct {
-	ema      float64
-	lastSeen time.Time
+	ema        float64
+	lastSeen   time.Time // server receipt time: used for liveness
+	sampleAt   time.Time // gateway measurement time: used for synchronization
+	txPowerRef float64   // advertised or surveyed beacon RSSI at one metre
 }
 
 type assetTrack struct {
@@ -180,6 +314,10 @@ type assetTrack struct {
 	// When the robust filter last took a trilaterated (3+ gateway) point:
 	// the time of the last live position.
 	posAt time.Time
+	// Quality of the latest accepted live position. These are exposed so a map
+	// pin is never mistaken for a survey-grade coordinate.
+	posResidualM float64
+	posHDOP      float64
 
 	// Gate + median + One Euro filtered trilateration; see robust.go.
 	robust robustTriFilter
@@ -195,17 +333,19 @@ const minPosGateways = 3
 // a real trilateration (minPosGateways or more). It runs per sighting (not
 // per API read), so the filtering doesn't depend on how often the UI polls.
 func (a *assetTrack) updatePosition(now time.Time) {
-	x, y, n, ok := rawPosition(a.readings, now)
-	if !ok {
-		n = 0
-	}
-	a.posGateways = n
-	if n < minPosGateways {
+	pts := freshAnchors(a.readings, now)
+	a.posGateways = len(pts)
+	if len(pts) < minPosGateways {
 		return
 	}
-	a.robust.update(x, y, now)
-	if a.robust.ok {
+	e, ok := solvePosition(pts)
+	if !ok || !e.usable() {
+		return
+	}
+	if a.robust.update(e.x, e.y, now) {
 		a.posAt = now
+		a.posResidualM = e.residualM
+		a.posHDOP = e.hdop
 	}
 }
 
@@ -227,12 +367,23 @@ func NewTracker() *Tracker {
 	}
 }
 
-// Observe records one sighting of an asset by a gateway and re-resolves the
-// asset's zone.
+// Observe records a sighting received now. Production ingest calls ObserveAt
+// so the solver can also use a verified gateway measurement timestamp.
 func (t *Tracker) Observe(minor uint16, gatewayMAC string, rssi int) {
+	t.ObserveAt(minor, gatewayMAC, rssi, txPowerRef, time.Time{})
+}
+
+// ObserveAt records one sighting. observedAt is trusted only when it is close
+// to server time; a badly configured gateway clock falls back to receipt time
+// instead of making every position look stale.
+func (t *Tracker) ObserveAt(minor uint16, gatewayMAC string, rssi int, advertisedTxPower float64, observedAt time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	now := t.now()
+	if observedAt.IsZero() || math.Abs(now.Sub(observedAt).Seconds()) > maxGatewayClockDrift.Seconds() {
+		observedAt = now
+	}
+	ref := calibratedTxPower(minor, advertisedTxPower)
 
 	a := t.tracks[minor]
 	if a == nil {
@@ -245,10 +396,12 @@ func (t *Tracker) Observe(minor uint16, gatewayMAC string, rssi int) {
 		// First reading, or the old EMA is too stale to blend with — the
 		// asset may have physically moved since. Start over from the raw
 		// value rather than dragging in minutes-old signal.
-		a.readings[gatewayMAC] = &reading{ema: float64(rssi), lastSeen: now}
+		a.readings[gatewayMAC] = &reading{ema: float64(rssi), lastSeen: now, sampleAt: observedAt, txPowerRef: ref}
 	} else {
 		r.ema = emaAlpha*float64(rssi) + (1-emaAlpha)*r.ema
 		r.lastSeen = now
+		r.sampleAt = observedAt
+		r.txPowerRef = ref
 	}
 	a.lastSeen = now
 
@@ -309,6 +462,12 @@ type AssetView struct {
 	// known position, from RobAt. Drawn faded in the UI.
 	RobLive bool      `json:"rob_live"`
 	RobAt   time.Time `json:"rob_at"` // time of the last live position; zero if none
+	// Quality diagnostics for the latest accepted live position. HDOP describes
+	// anchor geometry; residual is RSSI-circle disagreement; snap is the land
+	// correction applied before display. Smaller values are better.
+	RobResidualM float64 `json:"rob_residual_m"`
+	RobHDOP      float64 `json:"rob_hdop"`
+	RobSnapM     float64 `json:"rob_snap_m"`
 
 	// RobX/RobY: trilateration through the robust filter in robust.go
 	// (sea snap, outlier gate, median, One Euro), normalised 0..1 over the
@@ -360,16 +519,21 @@ func (t *Tracker) Assets() []AssetView {
 		// Live while minPosGateways or more gateways hear the asset right
 		// now. With fewer (or offline), the last live position stays as
 		// the previous known location, flagged not live.
-		n := len(freshAnchors(a.readings, now))
+		pts := freshAnchors(a.readings, now)
+		n := len(pts)
 		v.RobGateways = n
 		if r := &a.robust; r.ok {
 			x, y := r.position()
 			v.RobX, v.RobY = metresToMap(x, y)
 			v.RobLat, v.RobLon = metresToLatLon(x, y)
 			v.RobAt = a.posAt
+			v.RobResidualM = a.posResidualM
+			v.RobHDOP = a.posHDOP
+			v.RobSnapM = r.snapDistanceM()
 			v.HasRobust = true
-			if n >= minPosGateways && v.Online {
-				_, _, v.RobLive = trilaterate(a.readings, now)
+			if n >= minPosGateways && v.Online && now.Sub(a.posAt) <= maxAnchorSkew {
+				e, solved := solvePosition(pts)
+				v.RobLive = solved && e.usable()
 			}
 		}
 		views[minor] = v

@@ -6,9 +6,9 @@ import (
 	"time"
 )
 
-// Robust position filter: the only position filter. Every raw position
-// (rawPosition in tracker.go: trilateration, or a 1-2 gateway fallback) goes
-// through these stages, and the result is the position shown on the map.
+// Robust position filter: the only position filter. Every time-coherent,
+// quality-checked trilateration from tracker.go goes through these stages, and
+// the result is the position shown on the map.
 //
 //  0. Sea no-go zone (landmask.go): a point in open water is snapped onto
 //     the nearest shore or pier, or dropped if it's far out to sea. Assets
@@ -79,6 +79,7 @@ type robustTriFilter struct {
 	x, y    float64 // filtered output
 	vx, vy  float64 // smoothed velocity, m/s
 	updated time.Time
+	snapM   float64 // distance the latest accepted point was moved onto land
 	ok      bool
 }
 
@@ -93,16 +94,16 @@ func (f *robustTriFilter) reset(p pointM, hist []pointM, now time.Time) {
 }
 
 // update folds one raw trilaterated point (map metres) into the filter.
-func (f *robustTriFilter) update(x, y float64, now time.Time) {
+func (f *robustTriFilter) update(x, y float64, now time.Time) bool {
 	// Off the map: never a plausible position, and not evidence of a move.
 	if x < -offMapMarginM || y < -offMapMarginM || x > mapWidthM+offMapMarginM || y > mapHeightM+offMapMarginM {
-		return
+		return false
 	}
 
 	// 0. Sea no-go zone.
 	sx, sy, d, ok := mask.snapToLand(x, y)
 	if !ok || d > seaSnapMaxM {
-		return
+		return false
 	}
 	x, y = sx, sy
 	p := pointM{x, y}
@@ -111,7 +112,8 @@ func (f *robustTriFilter) update(x, y float64, now time.Time) {
 	// asset may have moved anywhere): start over.
 	if !f.ok || now.Sub(f.updated) > posFreshWindow {
 		f.reset(p, []pointM{p}, now)
-		return
+		f.snapM = d
+		return true
 	}
 
 	dt := math.Max(now.Sub(f.updated).Seconds(), robustMinDt)
@@ -121,8 +123,10 @@ func (f *robustTriFilter) update(x, y float64, now time.Time) {
 		f.rejected = append(f.rejected, p)
 		if len(f.rejected) >= gateResetN {
 			f.reset(medianPoint(f.rejected), f.rejected, now)
+			f.snapM = d
+			return true
 		}
-		return
+		return false
 	}
 	f.rejected = nil
 
@@ -143,6 +147,8 @@ func (f *robustTriFilter) update(x, y float64, now time.Time) {
 	f.x = a*m.x + (1-a)*f.x
 	f.y = a*m.y + (1-a)*f.y
 	f.updated = now
+	f.snapM = d
+	return true
 }
 
 // euroAlpha is the One Euro filter's smoothing factor for a low-pass cutoff
@@ -180,4 +186,14 @@ func median(v []float64) float64 {
 func (f *robustTriFilter) position() (x, y float64) {
 	x, y, _, _ = mask.snapToLand(f.x, f.y)
 	return x, y
+}
+
+// snapDistanceM reports how far the current map position has been displaced
+// by the land constraint. It is diagnostics, not an accuracy guarantee.
+func (f *robustTriFilter) snapDistanceM() float64 {
+	_, _, displaySnapM, ok := mask.snapToLand(f.x, f.y)
+	if !ok {
+		return f.snapM
+	}
+	return math.Max(f.snapM, displaySnapM)
 }

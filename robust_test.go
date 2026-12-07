@@ -119,9 +119,11 @@ func TestRobustSimulatedNoiseAndMovement(t *testing.T) {
 
 func TestAssetsReportRobustPosition(t *testing.T) {
 	tr, now := newTestTracker()
+	ax, ay := gwM(gwA)
+	pointX, pointY := ax+1.1, ay
 	for _, gw := range []string{gwA, gwB, gwC} {
 		*now = now.Add(100 * time.Millisecond)
-		tr.Observe(1, gw, -65)
+		tr.Observe(1, gw, rssiForMapPoint(pointX, pointY, gw))
 	}
 	v := findAsset(t, tr, 1)
 	if !v.HasRobust || !v.RobLive || v.RobGateways != 3 {

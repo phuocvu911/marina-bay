@@ -39,6 +39,13 @@ type Zone struct {
 	// loudest-gateway-wins, so the sector is wherever this gateway wins.
 	SectorM float64 `json:"-"`
 
+	// Radio calibration. RSSIOffsetDB corrects this receiver's RSSI reading
+	// before distance conversion (positive means this gateway reports too low).
+	// PathLossN overrides the default environmental path-loss exponent. Leave
+	// both at zero until a survey has produced measured values.
+	RSSIOffsetDB float64 `json:"-"`
+	PathLossN    float64 `json:"-"`
+
 	// Derived from Lat/Lon at startup; don't set by hand.
 	//
 	// X, Y, W, H: sector rectangle on the map, normalised 0..1 from the
@@ -128,6 +135,50 @@ var assets = map[uint16]string{
 	3: "bucket",
 	4: "nappi",
 	5: "nappikakkonen",
+}
+
+// assetRadio holds optional beacon-specific calibration. RSSIAt1m overrides
+// the iBeacon advertised TxPower for a known asset. Most deployments should
+// first collect measurements through /log, then add only values obtained from
+// a surveyed one-metre reference rather than guessing them.
+type assetRadioCalibration struct {
+	RSSIAt1m float64
+}
+
+var assetRadio = map[uint16]assetRadioCalibration{
+	// Example after surveying a beacon:
+	// 1: {RSSIAt1m: -61.5},
+}
+
+func calibratedTxPower(minor uint16, advertised float64) float64 {
+	if c, ok := assetRadio[minor]; ok && c.RSSIAt1m != 0 {
+		return c.RSSIAt1m
+	}
+	if advertised != 0 {
+		return advertised
+	}
+	return txPowerRef
+}
+
+// calibratedRSSI returns the corrected RSSI and the radio-model parameters
+// for one gateway reading.
+func calibratedRSSI(z *Zone, r *reading) (rssi, ref, exponent float64) {
+	rssi, ref, exponent = r.ema, r.txPowerRef, pathLossN
+	if ref == 0 {
+		ref = txPowerRef
+	}
+	if z != nil {
+		rssi += z.RSSIOffsetDB
+		if z.PathLossN > 0 {
+			exponent = z.PathLossN
+		}
+	}
+	return rssi, ref, exponent
+}
+
+func calibratedDistance(z *Zone, r *reading) float64 {
+	rssi, ref, exponent := calibratedRSSI(z, r)
+	return rssiToDistanceModel(rssi, ref, exponent)
 }
 
 func assetName(minor uint16) string {

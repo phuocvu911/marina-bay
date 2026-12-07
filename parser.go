@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"time"
 )
 
 // The G1-E POSTs a JSON array. Entries are heterogeneous:
@@ -18,6 +19,32 @@ type rawEntry struct {
 	RSSI      int    `json:"rssi"`
 	Raw       string `json:"raw"` // base64 BLE advertising payload
 	Timestamp int64  `json:"timestamp"`
+}
+
+// observationTime converts the gateway's Unix timestamp to a measurement
+// time. G1-E captures use milliseconds, but accepting seconds, microseconds
+// and nanoseconds makes the ingest path resilient to firmware variations.
+// A timestamp from a badly set gateway clock is deliberately replaced by
+// receipt time; a false timestamp is worse than a slightly delayed sample.
+func observationTime(timestamp int64, receipt time.Time) time.Time {
+	if timestamp <= 0 {
+		return receipt
+	}
+	var observed time.Time
+	switch {
+	case timestamp >= 1e17:
+		observed = time.Unix(0, timestamp) // nanoseconds
+	case timestamp >= 1e14:
+		observed = time.UnixMicro(timestamp)
+	case timestamp >= 1e11:
+		observed = time.UnixMilli(timestamp)
+	default:
+		observed = time.Unix(timestamp, 0)
+	}
+	if observed.Before(receipt.Add(-maxGatewayClockDrift)) || observed.After(receipt.Add(maxGatewayClockDrift)) {
+		return receipt
+	}
+	return observed
 }
 
 type iBeacon struct {

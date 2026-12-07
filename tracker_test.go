@@ -25,6 +25,16 @@ func gwM(mac string) (x, y float64) {
 	return z.xM, z.yM
 }
 
+// rssiForMapPoint creates an integer RSSI observation for a known map point
+// under the default radio model. Position tests use it instead of arbitrary
+// equal RSSIs: equal ranges from the real, unevenly spaced gateways describe
+// incompatible circles and must now be rejected by the quality gate.
+func rssiForMapPoint(x, y float64, mac string) int {
+	gx, gy := gwM(mac)
+	d := math.Max(math.Hypot(x-gx, y-gy), minDistanceM)
+	return int(math.Round(distanceToRSSI(d)))
+}
+
 // approxEqualTol compares within an explicit tolerance.
 func approxEqualTol(a, b, tol float64) bool { return math.Abs(a-b) <= tol }
 
@@ -259,6 +269,97 @@ func TestTrilaterateCollinearAnchorsFail(t *testing.T) {
 	}
 }
 
+func TestTrilaterateRequiresTimeCoherentAnchors(t *testing.T) {
+	now := time.Now()
+	ax, ay := gwM(gwA)
+	pointX, pointY := ax+1.1, ay
+	readingAt := func(gw string, sampleAt time.Time) *reading {
+		gx, gy := gwM(gw)
+		d := math.Max(math.Hypot(pointX-gx, pointY-gy), minDistanceM)
+		return &reading{ema: distanceToRSSI(d), lastSeen: now, sampleAt: sampleAt, txPowerRef: txPowerRef}
+	}
+	readings := map[string]*reading{
+		gwA: readingAt(gwA, now),
+		gwB: readingAt(gwB, now.Add(-maxAnchorSkew-time.Millisecond)),
+		gwC: readingAt(gwC, now),
+	}
+	if got := len(freshAnchors(readings, now)); got != 2 {
+		t.Fatalf("synchronized anchors = %d, want 2 after excluding a sample beyond the %s skew", got, maxAnchorSkew)
+	}
+	if _, _, ok := trilaterate(readings, now); ok {
+		t.Error("trilaterate accepted samples made too far apart in time")
+	}
+}
+
+func TestSolvePositionDoesNotDependOnAnchorOrder(t *testing.T) {
+	const wantX, wantY = 30.0, 40.0
+	pts := []anchor{
+		{x: 0, y: 0, d: math.Hypot(wantX, wantY)},
+		{x: 100, y: 0, d: math.Hypot(wantX-100, wantY)},
+		{x: 0, y: 100, d: math.Hypot(wantX, wantY-100)},
+		{x: 100, y: 100, d: math.Hypot(wantX-100, wantY-100)},
+	}
+	e1, ok := solvePosition(pts)
+	if !ok {
+		t.Fatal("first solve failed")
+	}
+	pts[0], pts[3] = pts[3], pts[0]
+	e2, ok := solvePosition(pts)
+	if !ok {
+		t.Fatal("reordered solve failed")
+	}
+	if math.Hypot(e1.x-wantX, e1.y-wantY) > 1e-5 || math.Hypot(e2.x-e1.x, e2.y-e1.y) > 1e-5 {
+		t.Errorf("order changed solve: first=(%.6f,%.6f), reordered=(%.6f,%.6f), want (%.1f,%.1f)", e1.x, e1.y, e2.x, e2.y, wantX, wantY)
+	}
+}
+
+func TestPositionQualityRejectsPoorGeometryAndResidual(t *testing.T) {
+	// The real gateway cluster is poorly conditioned at the map's northwest.
+	farX, farY := 50.0, 50.0
+	var clustered []anchor
+	for _, gw := range []string{gwA, gwB, gwC} {
+		x, y := gwM(gw)
+		clustered = append(clustered, anchor{x: x, y: y, d: math.Hypot(farX-x, farY-y)})
+	}
+	e, ok := solvePosition(clustered)
+	if ok && e.usable() {
+		t.Errorf("clustered far estimate = %+v ok=%v, want poor geometry rejected", e, ok)
+	}
+
+	// These three ranges cannot describe one point despite well-spread anchors.
+	inconsistent := []anchor{{0, 0, 42}, {100, 0, 76}, {0, 100, 1}}
+	e, ok = solvePosition(inconsistent)
+	if !ok || e.usable() {
+		t.Errorf("inconsistent estimate = %+v ok=%v, want high residual rejected", e, ok)
+	}
+}
+
+func TestObserveAtFallsBackFromBadGatewayClock(t *testing.T) {
+	tr, now := newTestTracker()
+	badClock := now.Add(-maxGatewayClockDrift - time.Second)
+	tr.ObserveAt(1, gwA, -60, -59, badClock)
+	if got := tr.tracks[1].readings[gwA].sampleAt; !got.Equal(*now) {
+		t.Errorf("bad source clock sample time = %v, want receipt time %v", got, *now)
+	}
+
+	*now = now.Add(time.Second)
+	observed := now.Add(-500 * time.Millisecond)
+	tr.ObserveAt(1, gwA, -60, -59, observed)
+	if got := tr.tracks[1].readings[gwA].sampleAt; !got.Equal(observed) {
+		t.Errorf("near source clock sample time = %v, want %v", got, observed)
+	}
+}
+
+func TestGatewayCalibrationAffectsDistance(t *testing.T) {
+	z := &Zone{RSSIOffsetDB: 3, PathLossN: 2.2}
+	r := &reading{ema: -70, txPowerRef: -60}
+	got := calibratedDistance(z, r)
+	want := rssiToDistanceModel(-67, -60, 2.2)
+	if !approxEqualTol(got, want, 1e-9) {
+		t.Errorf("calibrated distance = %v, want %v", got, want)
+	}
+}
+
 func TestProximityHint(t *testing.T) {
 	cases := []struct {
 		ema  float64
@@ -359,10 +460,12 @@ func TestRawPositionNoGatewaysHasNoPosition(t *testing.T) {
 func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 	tr, now := newTestTracker()
 	step := func() { *now = now.Add(100 * time.Millisecond) }
+	ax, ay := gwM(gwA)
+	pointX, pointY := ax+1.1, ay
 
-	tr.Observe(1, gwA, -65)
+	tr.Observe(1, gwA, rssiForMapPoint(pointX, pointY, gwA))
 	step()
-	tr.Observe(1, gwB, -65)
+	tr.Observe(1, gwB, rssiForMapPoint(pointX, pointY, gwB))
 	if v := findAsset(t, tr, 1); v.HasRobust || v.RobLive || v.RobGateways != 2 {
 		t.Errorf("2 gateways, never 3: has=%v live=%v gateways=%d, want no position", v.HasRobust, v.RobLive, v.RobGateways)
 	}
@@ -371,7 +474,7 @@ func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 	}
 
 	step()
-	tr.Observe(1, gwC, -65)
+	tr.Observe(1, gwC, rssiForMapPoint(pointX, pointY, gwC))
 	live := findAsset(t, tr, 1)
 	if !live.HasRobust || !live.RobLive || live.RobGateways != 3 || !live.RobAt.Equal(*now) {
 		t.Fatalf("3 gateways: has=%v live=%v gateways=%d at=%v, want a live position at %v",
@@ -381,7 +484,7 @@ func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 
 	// Only gwA keeps hearing it; gwB and gwC age out.
 	*now = now.Add(posFreshWindow + time.Second)
-	tr.Observe(1, gwA, -65)
+	tr.Observe(1, gwA, rssiForMapPoint(pointX, pointY, gwA))
 	v := findAsset(t, tr, 1)
 	if !v.HasRobust || v.RobLive || v.RobGateways != 1 || !approxEqual(v.RobX, live.RobX) || !approxEqual(v.RobY, live.RobY) || !v.RobAt.Equal(fixAt) {
 		t.Errorf("back to 1 gateway: has=%v live=%v at (%v,%v) from %v, want the previous position (%v,%v) from %v, not live",
@@ -397,7 +500,7 @@ func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 	// 3 gateways again: live.
 	for _, gw := range []string{gwA, gwB, gwC} {
 		step()
-		tr.Observe(1, gw, -65)
+		tr.Observe(1, gw, rssiForMapPoint(pointX, pointY, gw))
 	}
 	if v := findAsset(t, tr, 1); !v.RobLive || !v.RobAt.Equal(*now) {
 		t.Errorf("3 gateways again: live=%v at=%v, want live at %v", v.RobLive, v.RobAt, *now)
