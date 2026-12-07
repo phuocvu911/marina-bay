@@ -45,6 +45,35 @@ func newTestServer() *httptest.Server {
 	return httptest.NewServer(NewServer(NewTracker(), false).Routes())
 }
 
+// /api/version is what deploy.sh checks to prove the build it shipped is the
+// one running, so it has to answer and it has to carry the stamped value.
+func TestVersionEndpoint(t *testing.T) {
+	ts := newTestServer()
+	defer ts.Close()
+
+	res, err := http.Get(ts.URL + "/api/version")
+	if err != nil {
+		t.Fatalf("GET /api/version: %v", err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/version status = %d, want 200", res.StatusCode)
+	}
+	var got map[string]string
+	if err := json.NewDecoder(res.Body).Decode(&got); err != nil {
+		t.Fatalf("decode version: %v", err)
+	}
+	// Under `go test` the linker stamp is absent, so this is the default. The
+	// point is that the field is wired to the variable deploy.sh sets, not
+	// that it holds any particular string.
+	if got["version"] != version {
+		t.Errorf("version = %q, want %q (the build-stamped variable)", got["version"], version)
+	}
+	if got["version"] == "" {
+		t.Error("version is empty; deploy.sh compares against it and would never match")
+	}
+}
+
 func getAssets(t *testing.T, ts *httptest.Server, query string) []AssetView {
 	t.Helper()
 	res, err := http.Get(ts.URL + "/api/assets" + query)

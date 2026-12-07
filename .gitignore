@@ -1,2 +1,23 @@
 # `go build` in the module root drops an executable named after the module.
 /marina-bay
+
+# Cross-compiled deploy artifacts. deploy.sh builds into build/ and copies
+# from there; nothing compiled belongs in the repository. A committed binary
+# silently overrides the source it was built from, which is how two test
+# sessions were run against fixes that were not in the running build.
+/build/
+marina-bay-linux
+*.exe
+
+# Credentials. Keys live in ~/.ssh, never here. See DEPLOY.md.
+id_ed25519
+id_ed25519.pub
+id_rsa
+id_ecdsa
+*.pem
+*.key
+
+# Mistyped scp targets land here as local files named after the destination.
+ubuntu@*
+*@*.*.*.*
+.deploy.env

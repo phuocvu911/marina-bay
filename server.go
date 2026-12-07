@@ -52,6 +52,7 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /ingest", s.handleIngest)
 	mux.HandleFunc("GET /api/assets", s.handleAssets)
 	mux.HandleFunc("GET /api/gateways", s.handleGateways)
+	mux.HandleFunc("GET /api/version", s.handleVersion)
 	mux.HandleFunc("GET /api/log", s.handleLog)
 	mux.Handle("GET /log", noCache(http.HandlerFunc(s.handleLogPage)))
 	mux.Handle("GET /static/", noCache(http.FileServer(http.FS(uiFS))))
@@ -164,6 +165,14 @@ func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGateways(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.tracker.Gateways())
+}
+
+// handleVersion reports which build is running. deploy.sh polls it after a
+// restart and refuses to call the deploy done until it matches the commit it
+// shipped, so a copy that silently didn't land is a failed deploy rather than
+// a puzzling test session.
+func (s *Server) handleVersion(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, map[string]string{"version": version})
 }
 
 // handleLog serves the last logWindow of sightings (beaconlog.go), oldest
