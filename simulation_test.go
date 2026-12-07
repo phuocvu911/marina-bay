@@ -198,7 +198,8 @@ func TestSimulation(t *testing.T) {
 				f.HasRaw, f.N = true, n
 				f.ErrRaw = round3(math.Hypot(x-tx, y-ty))
 			}
-			if a.robust.ok {
+			// Same rule as the map: only drawn while 3+ gateways hear it.
+			if a.robust.ok && len(freshAnchors(a.readings, *now)) >= minPosGateways {
 				x, y := a.robust.position()
 				f.RobX, f.RobY = metresToMap(x, y)
 				f.HasRob = true

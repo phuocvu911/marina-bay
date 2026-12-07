@@ -31,11 +31,19 @@
   // trilateration through the robust filter (robust.go).
   const robDotEls = new Map();
 
+  function sinceText(iso) {
+    const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
+    return s < 60 ? s + " s ago" :
+      s < 3600 ? Math.floor(s / 60) + " min ago" :
+      new Date(iso).toLocaleString();
+  }
+
   function renderDotLayer(assets, els, layer, className, onlineKey, xKey, yKey, labelSuffix) {
     const seen = new Set();
     for (const a of assets) {
-      // Drawn whenever the server has a position, online or not: an offline
-      // asset stays at its last known position, faded.
+      // Live while 3+ gateways hear the asset. Otherwise (fewer gateways, or
+      // offline) the server still sends the previous known position, drawn
+      // faded.
       if (!a[onlineKey]) continue;
       seen.add(a.minor);
       let el = els.get(a.minor);
@@ -47,10 +55,10 @@
       }
       el.style.left = (a[xKey] * 100).toFixed(2) + "%";
       el.style.top = (a[yKey] * 100).toFixed(2) + "%";
-      el.classList.toggle("held", !a.online);
-      const from = a.rob_gateways >= 3 ? "trilaterated" :
-        a.rob_gateways === 2 ? "between 2 gateways" : "at nearest gateway";
-      el.title = a.name + labelSuffix + " (" + (a.online ? from : "last known") + ")";
+      el.classList.toggle("held", !a.rob_live);
+      el.title = a.name + labelSuffix + (a.rob_live
+        ? " (" + a.rob_gateways + " gateways)"
+        : " (previous known location, " + sinceText(a.rob_at) + ")");
     }
     for (const [minor, el] of els) {
       if (!seen.has(minor)) {

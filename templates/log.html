@@ -1,0 +1,192 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Beacon log · HSK Asset Tracker</title>
+<style>
+  :root {
+    --bg: #f4f6f8; --card: #ffffff; --ink: #1b2733; --muted: #62707d;
+    --accent: #0b6e99; --line: #e3e8ec;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 1rem; background: var(--bg); color: var(--ink);
+    font: 15px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  main { max-width: 1100px; margin: 0 auto; }
+  h1 { font-size: 1.3rem; margin: 0 0 .2rem; }
+  h2 { font-size: 1rem; margin: 1.4rem 0 .5rem; }
+  .sub { color: var(--muted); margin: 0 0 1rem; font-size: .9rem; }
+  a { color: var(--accent); }
+
+  .controls { display: flex; flex-wrap: wrap; gap: .5rem .8rem; align-items: center; margin-bottom: .6rem; }
+  .controls select, .controls button, .controls a.btn {
+    font: inherit; font-size: .9rem; padding: .35rem .7rem; border-radius: .4rem;
+    border: 1px solid #cdd6dd; background: var(--card); color: var(--ink); cursor: pointer; text-decoration: none;
+  }
+  .controls a.btn { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .status { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+
+  .tablewrap { background: var(--card); border-radius: .6rem; box-shadow: 0 1px 3px rgba(0,0,0,.08); overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: .85rem; font-variant-numeric: tabular-nums; }
+  th, td { padding: .35rem .6rem; border-bottom: 1px solid var(--line); text-align: right; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 600; position: sticky; top: 0; background: var(--card); }
+  th.l, td.l { text-align: left; }
+  tbody tr:last-child td { border-bottom: none; }
+  td.name { font-weight: 600; text-transform: capitalize; }
+  .muted { color: var(--muted); }
+  .empty { padding: 1rem; color: var(--muted); text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Beacon log</h1>
+  <p class="sub">Every sighting of a registered beacon from the last {{.WindowMins}} minutes, as the server
+    received it. Kept in memory only: older sightings drop off, and the log is empty after a restart.
+    <a href="/">← back to the map</a></p>
+
+  <div class="controls">
+    <select id="asset" aria-label="Asset">
+      <option value="0">All assets</option>
+      {{range .Assets}}<option value="{{.Minor}}">{{.Name}} (minor {{.Minor}})</option>{{end}}
+    </select>
+    <select id="gateway" aria-label="Gateway">
+      <option value="">All gateways</option>
+      {{range .Zones}}<option value="{{.MAC}}">{{.Name}}</option>{{end}}
+    </select>
+    <button id="pause">Pause</button>
+    <a class="btn" id="csv" href="/api/log?format=csv" download>Download CSV</a>
+    <span class="status" id="status"></span>
+  </div>
+
+  <h2>Summary per asset and gateway</h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr>
+        <th class="l">Asset</th><th class="l">Gateway</th><th>Sightings</th><th>Per min</th>
+        <th>RSSI min</th><th>RSSI avg</th><th>RSSI max</th><th>Smoothed</th><th>≈ Distance</th><th>Last seen</th>
+      </tr></thead>
+      <tbody id="summary"></tbody>
+    </table>
+  </div>
+
+  <h2>Sightings <span class="muted" id="shown"></span></h2>
+  <div class="tablewrap">
+    <table>
+      <thead><tr>
+        <th class="l">Time</th><th class="l">Asset</th><th class="l">Gateway</th><th>RSSI</th>
+        <th>Smoothed</th><th>≈ Distance</th><th class="l">Sector</th><th>Gateways hearing</th><th class="l">Position</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  const POLL_MS = 2000, MAX_ROWS = 300;
+  const assetSel = document.getElementById("asset");
+  const gwSel = document.getElementById("gateway");
+  const pauseBtn = document.getElementById("pause");
+  const csv = document.getElementById("csv");
+  const status = document.getElementById("status");
+  let paused = false;
+
+  const td = (text, cls) => {
+    const c = document.createElement("td");
+    c.textContent = text;
+    if (cls) c.className = cls;
+    return c;
+  };
+  const time = (iso) => {
+    const d = new Date(iso);
+    return d.toLocaleTimeString([], { hour12: false }) + "." + String(d.getMilliseconds()).padStart(3, "0");
+  };
+  const ago = (iso) => Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000)) + " s ago";
+
+  function render(entries) {
+    const gw = gwSel.value;
+    const list = gw ? entries.filter((e) => e.gateway_mac === gw) : entries;
+
+    // Summary, grouped by asset then gateway.
+    const groups = new Map();
+    for (const e of list) {
+      const k = e.minor + "|" + e.gateway_mac;
+      let g = groups.get(k);
+      if (!g) groups.set(k, g = { e, n: 0, sum: 0, min: Infinity, max: -Infinity, first: e.time });
+      g.n++; g.sum += e.rssi; g.min = Math.min(g.min, e.rssi); g.max = Math.max(g.max, e.rssi);
+      g.e = e; // newest, since entries are oldest first
+    }
+    const summary = document.getElementById("summary");
+    summary.textContent = "";
+    const sorted = [...groups.values()].sort((a, b) =>
+      a.e.asset.localeCompare(b.e.asset) || a.e.gateway.localeCompare(b.e.gateway));
+    for (const g of sorted) {
+      const mins = Math.max((new Date(g.e.time) - new Date(g.first)) / 60000, 1 / 60);
+      const tr = document.createElement("tr");
+      tr.append(
+        td(g.e.asset, "l name"), td(g.e.gateway, "l"), td(g.n),
+        td(g.n > 1 ? (g.n / mins).toFixed(0) : "–"),
+        td(g.min), td((g.sum / g.n).toFixed(1)), td(g.max),
+        td(g.e.ema.toFixed(1)), td(g.e.dist_m.toFixed(1) + " m"), td(ago(g.e.time)));
+      summary.append(tr);
+    }
+    if (!sorted.length) {
+      const tr = document.createElement("tr");
+      const c = td("No sightings in the last {{.WindowMins}} minutes.", "empty");
+      c.colSpan = 10; tr.append(c); summary.append(tr);
+    }
+
+    // Raw sightings, newest first.
+    const rows = document.getElementById("rows");
+    rows.textContent = "";
+    const recent = list.slice(-MAX_ROWS).reverse();
+    for (const e of recent) {
+      const tr = document.createElement("tr");
+      tr.append(
+        td(time(e.time), "l"), td(e.asset, "l name"), td(e.gateway, "l"), td(e.rssi),
+        td(e.ema.toFixed(1)), td(e.dist_m.toFixed(1) + " m"), td(e.zone, "l"),
+        td(e.pos_gateways),
+        td(e.has_pos ? e.lat.toFixed(6) + ", " + e.lon.toFixed(6) : "–", "l"));
+      rows.append(tr);
+    }
+    document.getElementById("shown").textContent = list.length > MAX_ROWS
+      ? `(newest ${MAX_ROWS} of ${list.length}; the CSV has all)` : `(${list.length})`;
+  }
+
+  let inflight = null;
+  async function refresh() {
+    if (paused) return;
+    if (inflight) inflight.abort();
+    inflight = new AbortController();
+    const q = assetSel.value !== "0" ? "?minor=" + assetSel.value : "";
+    try {
+      const res = await fetch("/api/log" + q, { signal: inflight.signal });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      render(await res.json());
+      status.textContent = "updated " + new Date().toLocaleTimeString([], { hour12: false });
+    } catch (e) {
+      if (e.name !== "AbortError") status.textContent = "update failed: " + e.message;
+    }
+  }
+
+  function updateCSVLink() {
+    csv.href = "/api/log?format=csv" + (assetSel.value !== "0" ? "&minor=" + assetSel.value : "");
+  }
+  assetSel.addEventListener("change", () => { updateCSVLink(); refresh(); });
+  gwSel.addEventListener("change", refresh);
+  pauseBtn.addEventListener("click", () => {
+    paused = !paused;
+    pauseBtn.textContent = paused ? "Resume" : "Pause";
+    status.textContent = paused ? "paused" : "";
+    if (!paused) refresh();
+  });
+
+  refresh();
+  setInterval(refresh, POLL_MS);
+})();
+</script>
+</body>
+</html>

@@ -234,20 +234,39 @@ func TestRSSIToDistanceLouderIsCloser(t *testing.T) {
 // 2026-12-07 marina recording, where the trolley's fix wandered because the
 // solver accepted constellations and readings it had no business accepting.
 
-// {gwA, gwB, gwC} enclose 73 m² against the other triples' 551-1262 m² and
-// condition at 11-29 depending on which anchor ends up as the reference,
-// against 1.4-4.0 for every other combination. In the recording that one
-// triple put the trolley 119 m from where all the others put it, 32 times.
-// The old guard (|det| < 1e-9) could not catch it: det there is 3.4e5.
+// Near-collinear, as opposed to the exactly-collinear case below. This is the
+// gap the old |det| < 1e-9 guard left wide open: these three anchors are 12 m
+// off a 400 m straight line, which conditions at 33-83 and would amplify any
+// distance error enormously, yet det is about 9.2e7 — nine orders of
+// magnitude above that threshold, so the old check waved it straight through.
+//
+// Fake gateways rather than real ones on purpose. With the corrected gateway
+// positions no real constellation is ill-conditioned any more (every triple
+// scores 1.4-6.8), so this guard is a safety net for a future registry edit
+// or an added gateway, not something today's registry trips.
 func TestSolveAnchorsRefusesIllConditionedConstellation(t *testing.T) {
 	now := time.Now()
+	fake := map[string]*Zone{
+		"fakenear1": {Name: "fakenear1", xM: 50, yM: 200},
+		"fakenear2": {Name: "fakenear2", xM: 250, yM: 200},
+		"fakenear3": {Name: "fakenear3", xM: 450, yM: 212},
+	}
+	for mac, z := range fake {
+		gatewayZone[mac] = z
+	}
+	t.Cleanup(func() {
+		for mac := range fake {
+			delete(gatewayZone, mac)
+		}
+	})
+
 	readings := map[string]*reading{
-		gwA: {posEMA: -70, lastSeen: now},
-		gwB: {posEMA: -65, lastSeen: now},
-		gwC: {posEMA: -60, lastSeen: now},
+		"fakenear1": {posEMA: -50, lastSeen: now},
+		"fakenear2": {posEMA: -55, lastSeen: now},
+		"fakenear3": {posEMA: -60, lastSeen: now},
 	}
 	if x, y, ok := trilaterate(readings, now); ok {
-		t.Errorf("trilaterate = (%.1f,%.1f), ok=true; want refused: these three anchors are nearly in a line", x, y)
+		t.Errorf("trilaterate = (%.1f,%.1f), ok=true; want refused: these anchors are nearly in a line", x, y)
 	}
 }
 
@@ -259,6 +278,7 @@ func TestSolveAnchorsAcceptsEverySoundConstellation(t *testing.T) {
 		name string
 		gws  []string
 	}{
+		{"gwA+gwC+gwB", []string{gwA, gwC, gwB}},
 		{"gwA+gwC+gwD", []string{gwA, gwC, gwD}},
 		{"gwA+gwB+gwD", []string{gwA, gwB, gwD}},
 		{"gwC+gwB+gwD", []string{gwC, gwB, gwD}},
@@ -268,8 +288,12 @@ func TestSolveAnchorsAcceptsEverySoundConstellation(t *testing.T) {
 		for i, gw := range c.gws {
 			readings[gw] = &reading{posEMA: -60 - float64(i), lastSeen: now}
 		}
+		// Every real constellation must keep solving. The conditioning guard
+		// is there for bad geometry, and with the corrected gateway positions
+		// this registry has none — if one of these starts failing, either the
+		// registry moved a gateway into a line or the cap is too tight.
 		if _, _, ok := trilaterate(readings, now); !ok {
-			t.Errorf("%s: ok = false, want a solution — only the near-collinear triple should be refused", c.name)
+			t.Errorf("%s: ok = false, want a solution — no real constellation should be refused", c.name)
 		}
 	}
 }
@@ -496,21 +520,107 @@ func TestRawPositionNoGatewaysHasNoPosition(t *testing.T) {
 	}
 }
 
-// An asset heard by a single gateway is still drawn, and stays on the map
-// (as its last known position) after it goes offline.
-func TestAssetAlwaysHasPositionOnceSeen(t *testing.T) {
+// An asset gets a live position only while 3+ gateways hear it. Before its
+// first 3-gateway fix it has none; after one, dropping below 3 gateways (or
+// going offline) keeps that position as the previous known location, not
+// live.
+func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 	tr, now := newTestTracker()
-	tr.Observe(1, gwA, -70)
-	v := findAsset(t, tr, 1)
-	if !v.HasRobust || v.RobGateways != 1 {
-		t.Fatalf("one gateway: has_robust=%v rob_gateways=%v, want a position from 1 gateway", v.HasRobust, v.RobGateways)
-	}
-	wantX, wantY := v.RobX, v.RobY
+	step := func() { *now = now.Add(100 * time.Millisecond) }
 
+	tr.Observe(1, gwA, -65)
+	step()
+	tr.Observe(1, gwB, -65)
+	if v := findAsset(t, tr, 1); v.HasRobust || v.RobLive || v.RobGateways != 2 {
+		t.Errorf("2 gateways, never 3: has=%v live=%v gateways=%d, want no position", v.HasRobust, v.RobLive, v.RobGateways)
+	}
+	if tr.tracks[1].robust.ok {
+		t.Error("robust filter was fed a 1-2 gateway point, want only trilaterated points")
+	}
+
+	step()
+	tr.Observe(1, gwC, -65)
+	live := findAsset(t, tr, 1)
+	if !live.HasRobust || !live.RobLive || live.RobGateways != 3 || !live.RobAt.Equal(*now) {
+		t.Fatalf("3 gateways: has=%v live=%v gateways=%d at=%v, want a live position at %v",
+			live.HasRobust, live.RobLive, live.RobGateways, live.RobAt, *now)
+	}
+	fixAt := *now
+
+	// Only gwA keeps hearing it; gwB and gwC age out.
+	*now = now.Add(posFreshWindow + time.Second)
+	tr.Observe(1, gwA, -65)
+	v := findAsset(t, tr, 1)
+	if !v.HasRobust || v.RobLive || v.RobGateways != 1 || !approxEqual(v.RobX, live.RobX) || !approxEqual(v.RobY, live.RobY) || !v.RobAt.Equal(fixAt) {
+		t.Errorf("back to 1 gateway: has=%v live=%v at (%v,%v) from %v, want the previous position (%v,%v) from %v, not live",
+			v.HasRobust, v.RobLive, v.RobX, v.RobY, v.RobAt, live.RobX, live.RobY, fixAt)
+	}
+
+	// Offline: still the previous known location.
 	*now = now.Add(staleAfter + time.Minute)
-	v = findAsset(t, tr, 1)
-	if v.Online || !v.HasRobust || !approxEqual(v.RobX, wantX) || !approxEqual(v.RobY, wantY) {
-		t.Errorf("offline: online=%v has_robust=%v at (%v,%v), want last known (%v,%v) still reported",
-			v.Online, v.HasRobust, v.RobX, v.RobY, wantX, wantY)
+	if v := findAsset(t, tr, 1); v.Online || !v.HasRobust || v.RobLive || !approxEqual(v.RobX, live.RobX) {
+		t.Errorf("offline: online=%v has=%v live=%v x=%v, want previous position %v kept", v.Online, v.HasRobust, v.RobLive, v.RobX, live.RobX)
+	}
+
+	// 3 gateways again: live.
+	for _, gw := range []string{gwA, gwB, gwC} {
+		step()
+		tr.Observe(1, gw, -65)
+	}
+	if v := findAsset(t, tr, 1); !v.RobLive || !v.RobAt.Equal(*now) {
+		t.Errorf("3 gateways again: live=%v at=%v, want live at %v", v.RobLive, v.RobAt, *now)
+	}
+}
+
+// solveAnchors' weighted refinement: exact distances still give the exact
+// point, and a far gateway with a bad distance pulls the result less than in
+// the unweighted solve.
+func TestWeightedSolveExactDistances(t *testing.T) {
+	tx, ty := 290.0, 560.0
+	var pts []anchor
+	for _, mac := range []string{gwA, gwB, gwC, "ac233fc26fb8"} {
+		x, y := gwM(mac)
+		pts = append(pts, anchor{x: x, y: y, d: math.Hypot(tx-x, ty-y)})
+	}
+	x, y, ok := solveAnchors(pts)
+	if !ok || math.Hypot(x-tx, y-ty) > 0.05 {
+		t.Errorf("solveAnchors = (%v,%v,%v), want (%v,%v)", x, y, ok, tx, ty)
+	}
+}
+
+func TestWeightedSolveDiscountsFarNoisyGateway(t *testing.T) {
+	// Beacon right next to gateway 0; gateway 3 is far and its distance is
+	// 40% too long (a few dB of noise at range).
+	pts := []anchor{
+		{x: 0, y: 0}, {x: 40, y: 0}, {x: 0, y: 40}, {x: 60, y: 60},
+	}
+	tx, ty := 3.0, 4.0
+	for i := range pts {
+		pts[i].d = math.Hypot(tx-pts[i].x, ty-pts[i].y)
+	}
+	pts[3].d *= 1.4
+
+	lx, ly, ok := solveAnchorsLinear(pts)
+	if !ok {
+		t.Fatal("linear solve failed")
+	}
+	wx, wy, ok := solveAnchors(pts)
+	if !ok {
+		t.Fatal("weighted solve failed")
+	}
+	lin, wtd := math.Hypot(lx-tx, ly-ty), math.Hypot(wx-tx, wy-ty)
+	if wtd >= lin {
+		t.Errorf("weighted error %.2f m, unweighted %.2f m: want weighting to reduce the far gateway's pull", wtd, lin)
+	}
+}
+
+// Wildly inconsistent distances (no point fits them) must still give a
+// finite position: if the refinement can't settle, the unweighted solution
+// is kept.
+func TestWeightedSolveFallsBackToLinear(t *testing.T) {
+	pts := []anchor{{x: 0, y: 0, d: 1000}, {x: 10, y: 0, d: 1}, {x: 0, y: 10, d: 1}}
+	x, y, ok := solveAnchors(pts)
+	if !ok || math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+		t.Errorf("solveAnchors = (%v,%v,%v), want a finite point", x, y, ok)
 	}
 }

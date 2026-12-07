@@ -161,11 +161,79 @@ func strongAnchors(pts []anchor) []anchor {
 	return pts
 }
 
-// solveAnchors is trilaterate's least-squares solve over 3+ anchors. It
-// refuses a constellation whose geometry would amplify distance error beyond
-// maxAnchorCond — anchors in a near-straight line, or bunched close together
-// relative to their spread.
+// solveAnchors is trilaterate's solve over 3+ anchors: the linear
+// least-squares solution (solveAnchorsLinear) as a starting point, refined by
+// weighting each gateway by how much its distance can be trusted
+// (refineWeighted).
 func solveAnchors(pts []anchor) (x, y float64, ok bool) {
+	x, y, ok = solveAnchorsLinear(pts)
+	if !ok {
+		return 0, 0, false
+	}
+	if wx, wy, ok := refineWeighted(pts, x, y); ok {
+		return wx, wy, true
+	}
+	return x, y, true // refinement didn't settle; keep the linear solution
+}
+
+// Weighted refinement tuning. RSSI noise is a roughly constant error in dB,
+// which the log-distance model turns into a distance error proportional to
+// the distance: a gateway twice as far is about twice as uncertain, so it
+// gets a quarter of the weight (1/d^2). weightMinDistM floors d so a very
+// close gateway can't take all the weight.
+const (
+	weightMinDistM  = 2.0
+	refineMaxIter   = 20
+	refineTolM      = 0.01 // stop once a step moves the point less than this
+	refineMaxShiftM = 200  // a refinement this far from the start has diverged
+)
+
+// refineWeighted improves a position estimate by weighted least squares on
+// the actual circle equations: it finds the point whose distances to the
+// gateways best match their RSSI distances, with each gateway's mismatch
+// weighted by 1/d^2. Solved by Gauss-Newton from (x0,y0). ok is false if it
+// doesn't converge, so the caller can keep (x0,y0).
+func refineWeighted(pts []anchor, x0, y0 float64) (x, y float64, ok bool) {
+	x, y = x0, y0
+	for range refineMaxIter {
+		var jtwj11, jtwj12, jtwj22, jtwe1, jtwe2 float64
+		for _, p := range pts {
+			dx, dy := x-p.x, y-p.y
+			r := math.Hypot(dx, dy)
+			if r < 1e-6 {
+				r = 1e-6 // sitting on a gateway: direction undefined, any will do
+			}
+			ux, uy := dx/r, dy/r // d(r)/d(x,y)
+			e := r - p.d         // mismatch, metres
+			d := math.Max(p.d, weightMinDistM)
+			w := 1 / (d * d)
+			jtwj11 += w * ux * ux
+			jtwj12 += w * ux * uy
+			jtwj22 += w * uy * uy
+			jtwe1 += w * ux * e
+			jtwe2 += w * uy * e
+		}
+		det := jtwj11*jtwj22 - jtwj12*jtwj12
+		if math.Abs(det) < 1e-12 {
+			return 0, 0, false
+		}
+		sx := -(jtwj22*jtwe1 - jtwj12*jtwe2) / det
+		sy := -(jtwj11*jtwe2 - jtwj12*jtwe1) / det
+		x, y = x+sx, y+sy
+		if math.IsNaN(x) || math.IsNaN(y) || math.Hypot(x-x0, y-y0) > refineMaxShiftM {
+			return 0, 0, false
+		}
+		if math.Hypot(sx, sy) < refineTolM {
+			return x, y, true
+		}
+	}
+	return 0, 0, false
+}
+
+// solveAnchorsLinear is the unweighted linear least-squares solve over 3+
+// anchors: subtracting the nearest gateway's circle equation from each
+// other's cancels the squared terms and leaves a linear system.
+func solveAnchorsLinear(pts []anchor) (x, y float64, ok bool) {
 	ref := pts[0]
 	var sumAA, sumAB, sumBB, sumAC, sumBC float64
 	for _, p := range pts[1:] {
@@ -187,7 +255,9 @@ func solveAnchors(pts []anchor) (x, y float64, ok bool) {
 	// come straight out of the trace and determinant, and cond(A) is the
 	// square root of their ratio. Note this depends only on where the
 	// gateways are, not on the distances: conditioning is a property of the
-	// constellation, so a bad one is bad for every reading it ever produces.
+	// constellation, so a bad one is bad for every reading it ever produces —
+	// and refusing it here also spares refineWeighted, whose Gauss-Newton
+	// step is built on the same geometry and so inherits the same weakness.
 	tr := sumAA + sumBB
 	disc := tr*tr/4 - det
 	if disc < 0 {
@@ -204,9 +274,10 @@ func solveAnchors(pts []anchor) (x, y float64, ok bool) {
 	return x, y, true
 }
 
-// rawPosition is the unfiltered position fed into the robust filter, using
-// as many gateways as have heard the beacon within posFreshWindow, so an asset
-// always gets a position, however few gateways hear it. n is how many
+// rawPosition is the unfiltered position, using as many gateways as have
+// heard the beacon within posFreshWindow. Only n >= minPosGateways points are
+// fed to the robust filter (updatePosition); the 1-2 gateway fallbacks below
+// are still computed so callers can see what they would be. n is how many
 // gateways the point came from:
 //
 //   - 3+: trilaterate.
@@ -262,21 +333,36 @@ type assetTrack struct {
 
 	// How many gateways the latest raw position came from (see rawPosition).
 	posGateways int
+	// When the robust filter last took a trilaterated (3+ gateway) point:
+	// the time of the last live position.
+	posAt time.Time
 
 	// Gate + median + One Euro filtered trilateration; see robust.go.
 	robust robustTriFilter
 }
 
-// updatePosition feeds a fresh rawPosition() into the robust filter. It runs
-// per sighting (not per API read), so the filtering doesn't depend on how
-// often the UI polls.
+// minPosGateways is how many gateways must hear an asset (within
+// posFreshWindow) for it to get a position at all. Below this the raw point
+// is only a guess (on a gateway, or on the line between two), so it is
+// neither fed to the robust filter nor drawn.
+const minPosGateways = 3
+
+// updatePosition feeds a fresh rawPosition() into the robust filter, but only
+// a real trilateration (minPosGateways or more). It runs per sighting (not
+// per API read), so the filtering doesn't depend on how often the UI polls.
 func (a *assetTrack) updatePosition(now time.Time) {
 	x, y, n, ok := rawPosition(a.readings, now)
 	if !ok {
-		return
+		n = 0
 	}
 	a.posGateways = n
-	a.robust.update(x, y, n, now)
+	if n < minPosGateways {
+		return
+	}
+	a.robust.update(x, y, now)
+	if a.robust.ok {
+		a.posAt = now
+	}
 }
 
 // Tracker holds all in-memory state: per-asset signal readings and gateway
@@ -285,6 +371,7 @@ type Tracker struct {
 	mu         sync.RWMutex
 	tracks     map[uint16]*assetTrack
 	heartbeats map[string]time.Time // gateway MAC -> last heartbeat
+	log        beaconLog            // last logWindow of sightings; see beaconlog.go
 	now        func() time.Time     // injectable clock for tests
 }
 
@@ -324,6 +411,7 @@ func (t *Tracker) Observe(minor uint16, gatewayMAC string, rssi int) {
 
 	a.resolveZone(now)
 	a.updatePosition(now)
+	t.logSighting(a, gatewayMAC, rssi, now)
 }
 
 // resolveZone picks the owning gateway. The current owner keeps the asset
@@ -368,15 +456,21 @@ type AssetView struct {
 	LastSeen     time.Time `json:"last_seen"`     // zero if never seen
 	Online       bool      `json:"online"`
 
-	// RobGateways: how many gateways the latest raw position came from: 3+
-	// trilaterated, 2 between two gateways, 1 at the gateway itself.
+	// RobGateways: how many gateways hear the asset right now (within
+	// posFreshWindow).
 	RobGateways int `json:"rob_gateways"`
 
-	// RobX/RobY: rawPosition through the robust filter in robust.go
+	// RobLive: minPosGateways or more gateways hear the asset right now, so
+	// RobX/RobY is its current position. False with HasRobust true: fewer
+	// gateways hear it (or it's offline), and RobX/RobY is the previous
+	// known position, from RobAt. Drawn faded in the UI.
+	RobLive bool      `json:"rob_live"`
+	RobAt   time.Time `json:"rob_at"` // time of the last live position; zero if none
+
+	// RobX/RobY: trilateration through the robust filter in robust.go
 	// (sea snap, outlier gate, median, One Euro), normalised 0..1 over the
-	// map image; RobLat/RobLon the same as WGS84. Set for every asset that
-	// has ever been placed, online or not (then it's the last known
-	// position). Meaningless unless HasRobust.
+	// map image; RobLat/RobLon the same as WGS84. Set (HasRobust) once the
+	// asset has had a live position, and kept until the server restarts.
 	RobX      float64 `json:"rob_x"`
 	RobY      float64 `json:"rob_y"`
 	RobLat    float64 `json:"rob_lat"`
@@ -420,12 +514,20 @@ func (t *Tracker) Assets() []AssetView {
 				v.Proximity = proximityHint(r.zoneEMA)
 			}
 		}
+		// Live while minPosGateways or more gateways hear the asset right
+		// now. With fewer (or offline), the last live position stays as
+		// the previous known location, flagged not live.
+		n := len(freshAnchors(a.readings, now))
+		v.RobGateways = n
 		if r := &a.robust; r.ok {
 			x, y := r.position()
 			v.RobX, v.RobY = metresToMap(x, y)
 			v.RobLat, v.RobLon = metresToLatLon(x, y)
-			v.RobGateways = a.posGateways
+			v.RobAt = a.posAt
 			v.HasRobust = true
+			if n >= minPosGateways && v.Online {
+				_, _, v.RobLive = trilaterate(a.readings, now)
+			}
 		}
 		views[minor] = v
 	}

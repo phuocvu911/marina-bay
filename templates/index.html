@@ -62,14 +62,20 @@
   #robdots { position: absolute; inset: 0; pointer-events: none; }
   /* Diamond, so it stays distinguishable from the round gateway markers. */
   .robdot {
-    position: absolute; width: .45rem; height: .45rem;
+    position: absolute; width: .225rem; height: .225rem;
     background: var(--rob-dot); transform: translate(-50%, -50%) rotate(45deg);
-    box-shadow: 0 0 0 1.5px var(--card);
+    box-shadow: 0 0 0 1px var(--card);
     transition: left .4s ease, top .4s ease;
   }
 
-  /* Offline asset: last known position. */
+
+  /* Previous known location: fewer than 3 gateways hear the asset now. */
   .robdot.held { opacity: .4; }
+  /* The layer above lets the mouse through (so gateways stay hoverable);
+     the markers themselves take it, for their name tooltip. The marker is
+     tiny, so an invisible ring around it widens the hover target. */
+  .robdot { pointer-events: auto; cursor: default; }
+  .robdot::before { content: ""; position: absolute; inset: -.4rem; }
 
   .legend {
     display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center;
@@ -120,18 +126,18 @@
 
     <!-- Per-asset position: trilateration through the robust filter
          (robust.go: sea snap, outlier gate, median, One Euro), from
-         /api/assets rob_x/rob_y/has_robust; drawn for every asset with a
-         position, faded when offline. Populated by app.js. -->
+         /api/assets rob_x/rob_y/has_robust; live while 3+ gateways hear the
+         asset, otherwise the previous known location, faded. Populated by app.js. -->
     <div id="robdots"></div>
   </div>
 
-  <p class="attribution">Aerial photo © City of Helsinki (Helsingin kaupunki), 2026, CC BY 4.0</p>
+  <p class="attribution"><a href="/log">Beacon log</a> · Aerial photo © City of Helsinki (Helsingin kaupunki), 2026, CC BY 4.0</p>
 
   <div class="legend">
     <span><i class="swatch" style="background: var(--accent)"></i>gateway</span>
     <span><i class="swatch" style="background: var(--offline)"></i>no heartbeat</span>
-    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>asset position</span>
-    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85); opacity: .4"></i>faded = offline, last known position</span>
+    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85)"></i>asset position (3+ gateways)</span>
+    <span><i class="swatch" style="background: var(--rob-dot); border-radius: 0; transform: rotate(45deg) scale(.85); opacity: .4"></i>faded = previous known location</span>
   </div>
 
   <div id="cards"></div>

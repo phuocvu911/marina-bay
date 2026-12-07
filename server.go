@@ -3,12 +3,15 @@ package main
 import (
 	"embed"
 	"encoding/base64"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"html/template"
 	"io"
 	"log"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -49,6 +52,8 @@ func (s *Server) Routes() *http.ServeMux {
 	mux.HandleFunc("POST /ingest", s.handleIngest)
 	mux.HandleFunc("GET /api/assets", s.handleAssets)
 	mux.HandleFunc("GET /api/gateways", s.handleGateways)
+	mux.HandleFunc("GET /api/log", s.handleLog)
+	mux.Handle("GET /log", noCache(http.HandlerFunc(s.handleLogPage)))
 	mux.Handle("GET /static/", noCache(http.FileServer(http.FS(uiFS))))
 	mux.Handle("GET /{$}", noCache(http.HandlerFunc(s.handleIndex)))
 	return mux
@@ -159,6 +164,81 @@ func (s *Server) handleAssets(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGateways(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, s.tracker.Gateways())
+}
+
+// handleLog serves the last logWindow of sightings (beaconlog.go), oldest
+// first. ?minor=N limits it to one asset; ?format=csv downloads it as CSV.
+func (s *Server) handleLog(w http.ResponseWriter, r *http.Request) {
+	var minor uint16
+	if m := r.URL.Query().Get("minor"); m != "" {
+		n, err := strconv.ParseUint(m, 10, 16)
+		if err != nil {
+			http.Error(w, "minor must be a number", http.StatusBadRequest)
+			return
+		}
+		minor = uint16(n)
+	}
+	entries := s.tracker.Log(minor)
+	if r.URL.Query().Get("format") != "csv" {
+		writeJSON(w, entries)
+		return
+	}
+
+	name := "beacon-log-" + time.Now().UTC().Format("20060102-150405") + ".csv"
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	cw := csv.NewWriter(w)
+	cw.Write([]string{"time_utc", "minor", "asset", "gateway", "gateway_mac", "rssi", "ema", "dist_m", "zone", "pos_gateways", "lat", "lon"})
+	for _, e := range entries {
+		lat, lon, n := "", "", ""
+		if e.HasPos {
+			lat = strconv.FormatFloat(e.Lat, 'f', 7, 64)
+			lon = strconv.FormatFloat(e.Lon, 'f', 7, 64)
+			n = strconv.Itoa(e.PosGateways)
+		}
+		cw.Write([]string{
+			e.Time.UTC().Format("2006-01-02T15:04:05.000Z"),
+			strconv.Itoa(int(e.Minor)), e.Asset, e.Gateway, e.GatewayMAC,
+			strconv.Itoa(e.RSSI),
+			strconv.FormatFloat(e.EMA, 'f', 1, 64),
+			strconv.FormatFloat(e.DistM, 'f', 1, 64),
+			e.Zone, n, lat, lon,
+		})
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		log.Printf("write csv: %v", err)
+	}
+}
+
+func (s *Server) handleLogPage(w http.ResponseWriter, r *http.Request) {
+	if err := s.tmpl.ExecuteTemplate(w, "log.html", map[string]any{
+		"Assets":     sortedAssets(),
+		"Zones":      zones,
+		"WindowMins": int(logWindow.Minutes()),
+	}); err != nil {
+		log.Printf("render log: %v", err)
+	}
+}
+
+// sortedAssets is the asset registry as a list, by minor, for the log page's
+// filter.
+func sortedAssets() []struct {
+	Minor uint16
+	Name  string
+} {
+	out := make([]struct {
+		Minor uint16
+		Name  string
+	}, 0, len(assets))
+	for m, n := range assets {
+		out = append(out, struct {
+			Minor uint16
+			Name  string
+		}{m, n})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Minor < out[j].Minor })
+	return out
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {

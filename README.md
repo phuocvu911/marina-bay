@@ -77,21 +77,24 @@ Each asset's position is a **raw position through the robust filter**
 (`robust.go`), drawn as an orange diamond and reported as `rob_x`/`rob_y`
 (normalised map coordinates) and `rob_lat`/`rob_lon`:
 
-1. **Raw position** (`rawPosition` in `tracker.go`), from every gateway that
+1. **Trilateration** (`rawPosition` in `tracker.go`), from every gateway that
    heard the beacon in the last 15 s, each giving a distance from its
-   smoothed RSSI:
-   - **3+ gateways**: trilateration (least-squares fit of the circles).
-   - **2 gateways**: the point on the line between them, nearer the louder
-     one in proportion to the distances.
-   - **1 gateway**: that gateway's own position.
-
-   `rob_gateways` in the API says which case the latest point came from.
+   smoothed RSSI. A linear least-squares fit gives a first point, which is
+   then refined by **weighted** least squares: each gateway counts by
+   1/distance², since a far gateway's distance is proportionally less
+   reliable. With 4 gateways, all 4 are used.
 2. **Robust filter**: points in the sea snapped to land (or dropped if far
    out), outliers rejected, median of the last 5 points, then a One Euro
    filter.
 
-Every asset that has been heard at least once is drawn. When it goes offline
-(30 s unheard) it stays at its last known position, **faded**.
+An asset's position is **live only while 3 or more gateways hear it**
+(`minPosGateways`); only those points are fed to the filter. With fewer, or
+when the asset goes offline, the last live position stays on the map
+**faded**, as the previous known location, until the server restarts. An
+asset that has never had 3 gateways has no marker. In the API: `rob_live`
+(current vs previous known), `rob_at` (time of the last live position) and
+`rob_gateways` (how many gateways hear it now, also "Gateways hearing" on
+`/log`).
 
 The only other smoothing is the per-gateway RSSI EMA (see Zone resolution
 below), which feeds both the distances and the sector choice.
@@ -116,6 +119,12 @@ script after changing `mapBounds` or the photo.
   hint, smoothed RSSI, seconds since last seen, online flag, estimated
   position (map coordinates and lat/lon). `q` is a
   case-insensitive substring filter on the name.
+- `GET /log` — the beacon log page: every sighting from the last 5 minutes,
+  with a summary per asset and gateway (sightings, RSSI min/avg/max, smoothed
+  RSSI, estimated distance) and the raw sightings, newest first.
+- `GET /api/log[?minor=N][&format=csv]` — the same log as JSON, or as a CSV
+  download. Kept in memory only (`beaconlog.go`), so it's empty after a
+  restart.
 - `GET /api/gateways` — each gateway's sector and last heartbeat, west to
   east (spot a dead gateway).
 - `GET /` — the UI: live search, asset cards, and the aerial map with each
@@ -151,6 +160,7 @@ cutoff.
 | `tools/make_landmask.py` | regenerates the land mask (needs Pillow) |
 | `simulation_test.go`, `tools/sim/` | filter simulation: `SIM_OUT=tools/sim/data.js go test -run TestSimulation .`, then open `tools/sim/index.html` |
 | `parser.go` | wire format structs, iBeacon AD-structure parser |
+| `beaconlog.go` | in-memory log of the last 5 minutes of sightings, for `/log` and `/api/log` |
 | `tracker.go` | in-memory state, sector resolver, trilateration (mutex-guarded) |
 | `server.go` | HTTP handlers, embedded templates/static |
 | `main.go` | flags and wiring |
