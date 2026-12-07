@@ -65,12 +65,12 @@ const defaultSectorM = 60.0
 var zones = []Zone{
 	// Gateway 1.
 	{Name: "aallonmurtaja", MAC: "AC:23:3F:C2:6F:B0", Lat: 60.1509377, Lon: 24.8916296},
-	// Gateway 2. ETRS-TM35FIN (EPSG:3067) N 6670097.738, E 383005.467
-	{Name: "kalastus", MAC: "AC:23:3F:C2:6F:AD", Lat: 60.151030, Lon: 24.892634},
+	// Gateway 2. Red marker in static/newspots.jpg.
+	{Name: "kalastus", MAC: "AC:23:3F:C2:6F:AD", Lat: 60.150668, Lon: 24.892601},
 	// Gateway 4. N 60° 09.060', E 24° 53.523'
 	{Name: "clubhouse etela", MAC: "AC:23:3F:C2:70:D4", Lat: 60.151000, Lon: 24.892050},
-	// Gateway 3.
-	{Name: "clubhouse pohjoinen", MAC: "AC:23:3F:C2:6F:B8", Lat: 60.1505584, Lon: 24.8919440},
+	// Gateway 3. Green marker in static/newspots.jpg.
+	{Name: "clubhouse pohjoinen", MAC: "AC:23:3F:C2:6F:B8", Lat: 60.150283, Lon: 24.892131},
 }
 
 // deriveGeometry fills in a zone's map geometry from its Lat/Lon.
