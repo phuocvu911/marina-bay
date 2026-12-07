@@ -79,7 +79,10 @@ Each asset's position is a **raw position through the robust filter**
 
 1. **Trilateration** (`rawPosition` in `tracker.go`), from every gateway that
    heard the beacon in the last 15 s, each giving a distance from its
-   smoothed RSSI; least squares finds the best-fitting point.
+   smoothed RSSI. A linear least-squares fit gives a first point, which is
+   then refined by **weighted** least squares: each gateway counts by
+   1/distance², since a far gateway's distance is proportionally less
+   reliable. With 4 gateways, all 4 are used.
 2. **Robust filter**: points in the sea snapped to land (or dropped if far
    out), outliers rejected, median of the last 5 points, then a One Euro
    filter.

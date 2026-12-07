@@ -71,6 +71,11 @@
 
   /* Previous known location: fewer than 3 gateways hear the asset now. */
   .robdot.held { opacity: .4; }
+  /* The layer above lets the mouse through (so gateways stay hoverable);
+     the markers themselves take it, for their name tooltip. The marker is
+     tiny, so an invisible ring around it widens the hover target. */
+  .robdot { pointer-events: auto; cursor: default; }
+  .robdot::before { content: ""; position: absolute; inset: -.4rem; }
 
   .legend {
     display: flex; flex-wrap: wrap; gap: .25rem 1rem; align-items: center;

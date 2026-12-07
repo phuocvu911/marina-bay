@@ -403,3 +403,56 @@ func TestPositionLiveWithThreeGatewaysElsePreviousKnown(t *testing.T) {
 		t.Errorf("3 gateways again: live=%v at=%v, want live at %v", v.RobLive, v.RobAt, *now)
 	}
 }
+
+// solveAnchors' weighted refinement: exact distances still give the exact
+// point, and a far gateway with a bad distance pulls the result less than in
+// the unweighted solve.
+func TestWeightedSolveExactDistances(t *testing.T) {
+	tx, ty := 290.0, 560.0
+	var pts []anchor
+	for _, mac := range []string{gwA, gwB, gwC, "ac233fc26fb8"} {
+		x, y := gwM(mac)
+		pts = append(pts, anchor{x: x, y: y, d: math.Hypot(tx-x, ty-y)})
+	}
+	x, y, ok := solveAnchors(pts)
+	if !ok || math.Hypot(x-tx, y-ty) > 0.05 {
+		t.Errorf("solveAnchors = (%v,%v,%v), want (%v,%v)", x, y, ok, tx, ty)
+	}
+}
+
+func TestWeightedSolveDiscountsFarNoisyGateway(t *testing.T) {
+	// Beacon right next to gateway 0; gateway 3 is far and its distance is
+	// 40% too long (a few dB of noise at range).
+	pts := []anchor{
+		{x: 0, y: 0}, {x: 40, y: 0}, {x: 0, y: 40}, {x: 60, y: 60},
+	}
+	tx, ty := 3.0, 4.0
+	for i := range pts {
+		pts[i].d = math.Hypot(tx-pts[i].x, ty-pts[i].y)
+	}
+	pts[3].d *= 1.4
+
+	lx, ly, ok := solveAnchorsLinear(pts)
+	if !ok {
+		t.Fatal("linear solve failed")
+	}
+	wx, wy, ok := solveAnchors(pts)
+	if !ok {
+		t.Fatal("weighted solve failed")
+	}
+	lin, wtd := math.Hypot(lx-tx, ly-ty), math.Hypot(wx-tx, wy-ty)
+	if wtd >= lin {
+		t.Errorf("weighted error %.2f m, unweighted %.2f m: want weighting to reduce the far gateway's pull", wtd, lin)
+	}
+}
+
+// Wildly inconsistent distances (no point fits them) must still give a
+// finite position: if the refinement can't settle, the unweighted solution
+// is kept.
+func TestWeightedSolveFallsBackToLinear(t *testing.T) {
+	pts := []anchor{{x: 0, y: 0, d: 1000}, {x: 10, y: 0, d: 1}, {x: 0, y: 10, d: 1}}
+	x, y, ok := solveAnchors(pts)
+	if !ok || math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
+		t.Errorf("solveAnchors = (%v,%v,%v), want a finite point", x, y, ok)
+	}
+}

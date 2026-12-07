@@ -104,8 +104,79 @@ func freshAnchors(readings map[string]*reading, now time.Time) []anchor {
 	return pts
 }
 
-// solveAnchors is trilaterate's least-squares solve over 3+ anchors.
+// solveAnchors is trilaterate's solve over 3+ anchors: the linear
+// least-squares solution (solveAnchorsLinear) as a starting point, refined by
+// weighting each gateway by how much its distance can be trusted
+// (refineWeighted).
 func solveAnchors(pts []anchor) (x, y float64, ok bool) {
+	x, y, ok = solveAnchorsLinear(pts)
+	if !ok {
+		return 0, 0, false
+	}
+	if wx, wy, ok := refineWeighted(pts, x, y); ok {
+		return wx, wy, true
+	}
+	return x, y, true // refinement didn't settle; keep the linear solution
+}
+
+// Weighted refinement tuning. RSSI noise is a roughly constant error in dB,
+// which the log-distance model turns into a distance error proportional to
+// the distance: a gateway twice as far is about twice as uncertain, so it
+// gets a quarter of the weight (1/d^2). weightMinDistM floors d so a very
+// close gateway can't take all the weight.
+const (
+	weightMinDistM  = 2.0
+	refineMaxIter   = 20
+	refineTolM      = 0.01 // stop once a step moves the point less than this
+	refineMaxShiftM = 200  // a refinement this far from the start has diverged
+)
+
+// refineWeighted improves a position estimate by weighted least squares on
+// the actual circle equations: it finds the point whose distances to the
+// gateways best match their RSSI distances, with each gateway's mismatch
+// weighted by 1/d^2. Solved by Gauss-Newton from (x0,y0). ok is false if it
+// doesn't converge, so the caller can keep (x0,y0).
+func refineWeighted(pts []anchor, x0, y0 float64) (x, y float64, ok bool) {
+	x, y = x0, y0
+	for range refineMaxIter {
+		var jtwj11, jtwj12, jtwj22, jtwe1, jtwe2 float64
+		for _, p := range pts {
+			dx, dy := x-p.x, y-p.y
+			r := math.Hypot(dx, dy)
+			if r < 1e-6 {
+				r = 1e-6 // sitting on a gateway: direction undefined, any will do
+			}
+			ux, uy := dx/r, dy/r // d(r)/d(x,y)
+			e := r - p.d         // mismatch, metres
+			d := math.Max(p.d, weightMinDistM)
+			w := 1 / (d * d)
+			jtwj11 += w * ux * ux
+			jtwj12 += w * ux * uy
+			jtwj22 += w * uy * uy
+			jtwe1 += w * ux * e
+			jtwe2 += w * uy * e
+		}
+		det := jtwj11*jtwj22 - jtwj12*jtwj12
+		if math.Abs(det) < 1e-12 {
+			return 0, 0, false
+		}
+		sx := -(jtwj22*jtwe1 - jtwj12*jtwe2) / det
+		sy := -(jtwj11*jtwe2 - jtwj12*jtwe1) / det
+		x, y = x+sx, y+sy
+		if math.IsNaN(x) || math.IsNaN(y) || math.Hypot(x-x0, y-y0) > refineMaxShiftM {
+			return 0, 0, false
+		}
+		if math.Hypot(sx, sy) < refineTolM {
+			return x, y, true
+		}
+	}
+	return 0, 0, false
+}
+
+// solveAnchorsLinear is the unweighted linear least-squares solve over 3+
+// anchors: subtracting the nearest gateway's circle equation from each
+// other's cancels the squared terms and leaves a linear system.
+func solveAnchorsLinear(pts []anchor) (x, y float64, ok bool) {
 	ref := pts[0]
 	var sumAA, sumAB, sumBB, sumAC, sumBC float64
 	for _, p := range pts[1:] {
