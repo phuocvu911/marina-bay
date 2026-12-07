@@ -11,21 +11,67 @@ committed the binary. Two test sessions were spent measuring fixes that were
 not in the running build. Compiled binaries are now gitignored, and nothing
 can be deployed without the server proving which commit it runs.
 
-## One-time setup
+## One-time setup on an Oracle Cloud VM
 
-Put the real target in a local file. It is gitignored; do not commit it.
+Do these once, on a fresh instance. Step 3 is the one that catches people:
+Oracle has **two** firewalls and opening only the cloud one looks exactly like
+the server being down.
+
+### 1. Check the instance architecture
+
+This decides what the binary is compiled for. Oracle's free tier offers both
+AMD (`VM.Standard.E2.1.Micro`, x86-64) and Ampere ARM (`VM.Standard.A1.Flex`,
+aarch64), and a binary for the wrong one simply fails to execute.
 
 ```sh
-cat > .deploy.env <<'EOF'
-export DEPLOY_HOST=ubuntu@<server-ip>
-export SSH_KEY=~/.ssh/marina        # omit to use ssh's default identity
-EOF
+ssh ubuntu@<server-ip> uname -m
 ```
 
-If the server is run by systemd, something like this as
-`/etc/systemd/system/marina-bay.service`:
+- `x86_64` → nothing to do; `deploy.sh` targets amd64.
+- `aarch64` → edit the `GOARCH=amd64` in `deploy.sh` to `GOARCH=arm64`.
 
-```ini
+### 2. Open the port in the VCN
+
+In the OCI console: **Networking → Virtual Cloud Networks → your VCN →
+Subnets → your subnet → Security Lists → Default Security List → Add Ingress
+Rule**.
+
+| Field | Value |
+|---|---|
+| Stateless | No |
+| Source CIDR | `0.0.0.0/0`, or the marina's public IP as `x.x.x.x/32` if it is static |
+| IP Protocol | TCP |
+| Destination Port Range | `8080` |
+
+Prefer the `/32`. `/ingest` has no authentication, so a world-open port lets
+anyone post fabricated sightings into the tracker.
+
+### 3. Open the port on the instance itself
+
+Oracle's Ubuntu images ship with restrictive `iptables` INPUT rules, which
+survive the cloud rule above and silently drop the gateways' connections.
+Check what is there first:
+
+```sh
+ssh ubuntu@<server-ip>
+sudo iptables -L INPUT -n --line-numbers
+```
+
+If you see a `REJECT` or `DROP` at the end and nothing for 8080, insert a rule
+ahead of it and persist it:
+
+```sh
+sudo iptables -I INPUT 1 -p tcp --dport 8080 -m state --state NEW -j ACCEPT
+sudo netfilter-persistent save      # apt install iptables-persistent if missing
+```
+
+If `ufw` is active on your image instead, use `sudo ufw allow 8080/tcp`. Check
+with `sudo ufw status`; on stock Oracle Ubuntu it is usually inactive.
+
+### 4. Create the service
+
+```sh
+sudo tee /etc/systemd/system/marina-bay.service >/dev/null <<'EOF'
 [Unit]
 Description=Marina asset tracker
 After=network-online.target
@@ -33,19 +79,60 @@ After=network-online.target
 [Service]
 ExecStart=/home/ubuntu/marina-bay
 Restart=always
+RestartSec=2
 User=ubuntu
 Environment=LISTEN_ADDR=:8080
 
 [Install]
 WantedBy=multi-user.target
+EOF
+sudo systemctl daemon-reload
+sudo systemctl enable marina-bay
 ```
+
+Do not start it yet — there is no binary at that path until the first deploy.
+
+### 5. Allow the restart without a password prompt
+
+`deploy.sh` runs the restart over a non-interactive ssh session, so a sudo
+password prompt would hang it.
 
 ```sh
-sudo systemctl enable --now marina-bay
+echo 'ubuntu ALL=(ALL) NOPASSWD: /bin/systemctl restart marina-bay' |
+  sudo tee /etc/sudoers.d/marina-bay
+sudo chmod 440 /etc/sudoers.d/marina-bay
 ```
 
-If it is **not** run by systemd, set `DEPLOY_RESTART` to whatever does restart
-it, e.g.
+### 6. Deploy
+
+From your laptop, in the checkout:
+
+```sh
+cat > .deploy.env <<'EOF'
+export DEPLOY_HOST=ubuntu@<server-ip>
+export SSH_KEY=~/.ssh/<your-new-key>
+EOF
+. .deploy.env && ./deploy.sh
+```
+
+It will not claim success unless the server reports back the commit it built.
+
+### 7. Confirm from outside
+
+From a machine that is not the VM — this is what the gateways will experience:
+
+```sh
+curl http://<server-ip>:8080/api/version    # {"version":"<sha>"}
+curl http://<server-ip>:8080/api/gateways
+open http://<server-ip>:8080/               # the map UI
+```
+
+If `/api/version` answers over ssh on the box but not from outside, it is a
+firewall layer, not the app. Re-check steps 2 and 3 in that order.
+
+## If the server is not run by systemd
+
+Set `DEPLOY_RESTART` to whatever does restart it, instead of step 4 above:
 
 ```sh
 export DEPLOY_RESTART='pkill -f marina-bay; cd /home/ubuntu && nohup ./marina-bay >> tracker.log 2>&1 &'
@@ -102,6 +189,19 @@ within a couple of seconds:
 curl http://<server-ip>:8080/api/gateways   # a heartbeat per gateway MAC
 curl http://<server-ip>:8080/api/log        # recent sightings, as JSON
 ```
+
+## Day-to-day operation on the VM
+
+```sh
+sudo systemctl status marina-bay          # running? since when?
+sudo journalctl -u marina-bay -f          # live log, including each sighting with -verbose
+sudo journalctl -u marina-bay | grep "asset tracker"   # which build, each restart
+curl localhost:8080/api/version           # which build, right now
+```
+
+Resource use is small — the binary is ~12 MB and all state is in memory for a
+handful of assets — so the free-tier shapes are ample. Nothing is written to
+disk, so there is nothing to rotate or clean up except the journal.
 
 ## Two things this does not solve
 
