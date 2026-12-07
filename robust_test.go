@@ -20,7 +20,7 @@ func TestMedianPoint(t *testing.T) {
 func TestRobustBootstrapsFromFirstPoint(t *testing.T) {
 	var f robustTriFilter
 	now := time.Now()
-	f.update(100, 450, now)
+	f.update(100, 450, 3, now)
 	if !f.ok || f.x != 100 || f.y != 450 {
 		t.Errorf("after first point = (%v,%v,ok=%v), want (100,450,true)", f.x, f.y, f.ok)
 	}
@@ -31,10 +31,10 @@ func TestRobustIgnoresSingleOutlier(t *testing.T) {
 	now := time.Now()
 	for i := 0; i < 10; i++ {
 		now = now.Add(250 * time.Millisecond)
-		f.update(100, 450, now)
+		f.update(100, 450, 3, now)
 	}
 	now = now.Add(250 * time.Millisecond)
-	f.update(60, 650, now) // ~200 m away in a quarter second
+	f.update(60, 650, 3, now) // ~200 m away in a quarter second
 	if d := math.Hypot(f.x-100, f.y-450); d > 0.01 {
 		t.Errorf("estimate moved %.2f m on a single outlier, want it ignored", d)
 	}
@@ -42,7 +42,7 @@ func TestRobustIgnoresSingleOutlier(t *testing.T) {
 
 func TestRobustDropsOffMapPoints(t *testing.T) {
 	var f robustTriFilter
-	f.update(-500, -500, time.Now())
+	f.update(-500, -500, 3, time.Now())
 	if f.ok {
 		t.Error("filter bootstrapped from a point far off the map, want it dropped")
 	}
@@ -51,23 +51,76 @@ func TestRobustDropsOffMapPoints(t *testing.T) {
 func TestRobustFollowsRealMoveAfterRepeatedRejections(t *testing.T) {
 	var f robustTriFilter
 	now := time.Now()
-	f.update(100, 450, now)
+	f.update(100, 450, 3, now)
 	// The asset is now consistently somewhere else: every point is outside
 	// the gate, so after gateResetN of them the filter must jump there.
 	for i := 0; i < gateResetN; i++ {
 		now = now.Add(10 * time.Millisecond)
-		f.update(60, 650, now)
+		f.update(60, 650, 3, now)
 	}
 	if d := math.Hypot(f.x-60, f.y-650); d > 0.01 {
 		t.Errorf("estimate is %.2f m from the new consistent position, want a reset onto it", d)
 	}
 }
 
+// The flip side of the test above: a run of far-off points that came from
+// fewer than resetMinAnchors gateways must not move the filter. Those are
+// positions of convenience — a gateway's own location, or a point on the line
+// between two — so a run of them means we have lost sight of the asset, not
+// that it is now sitting on a gateway. This is what made the dot appear to
+// wander between gateways in the 2026-12-07 recording.
+func TestRobustIgnoresRepeatedWeaklySourcedPoints(t *testing.T) {
+	var f robustTriFilter
+	now := time.Now()
+	f.update(100, 450, 3, now)
+
+	// Twice gateResetN of them, all well outside the gate, all 1-gateway.
+	for i := 0; i < 2*gateResetN; i++ {
+		now = now.Add(10 * time.Millisecond)
+		f.update(60, 650, 1, now)
+	}
+	if d := math.Hypot(f.x-100, f.y-450); d > 0.01 {
+		t.Errorf("estimate moved %.2f m on 1-gateway fallbacks alone, want it to hold position", d)
+	}
+
+	// A 2-gateway run is equally inadmissible.
+	for i := 0; i < 2*gateResetN; i++ {
+		now = now.Add(10 * time.Millisecond)
+		f.update(60, 650, 2, now)
+	}
+	if d := math.Hypot(f.x-100, f.y-450); d > 0.01 {
+		t.Errorf("estimate moved %.2f m on 2-gateway fallbacks, want it to hold position", d)
+	}
+
+	// But it must not be locked out forever: once the same place is reported
+	// by a real trilateration, the filter follows.
+	for i := 0; i < gateResetN; i++ {
+		now = now.Add(10 * time.Millisecond)
+		f.update(60, 650, 3, now)
+	}
+	if d := math.Hypot(f.x-60, f.y-650); d > 0.01 {
+		t.Errorf("estimate is %.2f m from the trilaterated position, want a reset onto it", d)
+	}
+}
+
+// The staleness re-bootstrap is the escape hatch that keeps the guard above
+// from stranding an asset: after posFreshWindow with nothing accepted, the
+// next point restarts the filter whatever produced it.
+func TestRobustStaleRestartAcceptsAWeaklySourcedPoint(t *testing.T) {
+	var f robustTriFilter
+	now := time.Now()
+	f.update(100, 450, 3, now)
+	f.update(150, 500, 1, now.Add(posFreshWindow+time.Second))
+	if f.x != 150 || f.y != 500 {
+		t.Errorf("filter at (%v,%v), want a fresh start at (150,500) even from one gateway", f.x, f.y)
+	}
+}
+
 func TestRobustRestartsAfterStaleGap(t *testing.T) {
 	var f robustTriFilter
 	now := time.Now()
-	f.update(100, 450, now)
-	f.update(150, 500, now.Add(posFreshWindow+time.Second)) // within the gate's widened window anyway, but stale
+	f.update(100, 450, 3, now)
+	f.update(150, 500, 3, now.Add(posFreshWindow+time.Second)) // within the gate's widened window anyway, but stale
 	if f.x != 150 || f.y != 500 {
 		t.Errorf("after a stale gap = (%v,%v), want a fresh start at (150,500)", f.x, f.y)
 	}
@@ -87,7 +140,7 @@ func TestRobustSimulatedNoiseAndMovement(t *testing.T) {
 		if rng.Intn(10) == 0 { // 10% wild solutions
 			x, y = truth.x+(rng.Float64()-0.5)*300, truth.y+(rng.Float64()-0.5)*300
 		}
-		f.update(x, y, now)
+		f.update(x, y, 3, now)
 	}
 	errM := func() float64 { return math.Hypot(f.x-truth.x, f.y-truth.y) }
 
@@ -119,7 +172,8 @@ func TestRobustSimulatedNoiseAndMovement(t *testing.T) {
 
 func TestAssetsReportRobustPosition(t *testing.T) {
 	tr, now := newTestTracker()
-	for _, gw := range []string{gwA, gwB, gwC} {
+	// A well-conditioned triple; {gwA, gwB, gwC} is refused by solveAnchors.
+	for _, gw := range []string{gwA, gwC, gwD} {
 		*now = now.Add(100 * time.Millisecond)
 		tr.Observe(1, gw, -65)
 	}
@@ -191,7 +245,7 @@ func TestRobustSnapsSeaPointOntoLand(t *testing.T) {
 		t.Fatal("no water cell 5-10 m from land on the mask")
 	}
 	var f robustTriFilter
-	f.update(wx, wy, time.Now())
+	f.update(wx, wy, 3, time.Now())
 	if !f.ok || !mask.isLand(f.x, f.y) {
 		t.Errorf("sea point (%.0f,%.0f) -> (%.0f,%.0f ok=%v), want it snapped onto land", wx, wy, f.x, f.y, f.ok)
 	}
@@ -203,7 +257,7 @@ func TestRobustDropsPointFarOutAtSea(t *testing.T) {
 		t.Fatalf("test point only %.0f m from land, want > %v", d, seaSnapMaxM)
 	}
 	var f robustTriFilter
-	f.update(x, y, time.Now())
+	f.update(x, y, 3, time.Now())
 	if f.ok {
 		t.Error("filter accepted a point far out at sea, want it dropped")
 	}

@@ -10,6 +10,7 @@ const (
 	gwA = "ac233fc26fb0" // aallonmurtaja
 	gwB = "ac233fc270d4" // clubhouse etela
 	gwC = "ac233fc26fad" // kalastus
+	gwD = "ac233fc26fb8" // clubhouse pohjoinen
 )
 
 // distanceToRSSI is rssiToDistance's inverse, so tests can build a reading
@@ -229,33 +230,123 @@ func TestRSSIToDistanceLouderIsCloser(t *testing.T) {
 	}
 }
 
+// Bad geometry and weak anchors. Both of these come straight out of the
+// 2026-12-07 marina recording, where the trolley's fix wandered because the
+// solver accepted constellations and readings it had no business accepting.
+
+// {gwA, gwB, gwC} enclose 73 m² against the other triples' 551-1262 m² and
+// condition at 11-29 depending on which anchor ends up as the reference,
+// against 1.4-4.0 for every other combination. In the recording that one
+// triple put the trolley 119 m from where all the others put it, 32 times.
+// The old guard (|det| < 1e-9) could not catch it: det there is 3.4e5.
+func TestSolveAnchorsRefusesIllConditionedConstellation(t *testing.T) {
+	now := time.Now()
+	readings := map[string]*reading{
+		gwA: {posEMA: -70, lastSeen: now},
+		gwB: {posEMA: -65, lastSeen: now},
+		gwC: {posEMA: -60, lastSeen: now},
+	}
+	if x, y, ok := trilaterate(readings, now); ok {
+		t.Errorf("trilaterate = (%.1f,%.1f), ok=true; want refused: these three anchors are nearly in a line", x, y)
+	}
+}
+
+// The refusal must be specific to bad geometry, not a blanket ban: the other
+// constellations have to keep solving or position estimation stops entirely.
+func TestSolveAnchorsAcceptsEverySoundConstellation(t *testing.T) {
+	now := time.Now()
+	for _, c := range []struct {
+		name string
+		gws  []string
+	}{
+		{"gwA+gwC+gwD", []string{gwA, gwC, gwD}},
+		{"gwA+gwB+gwD", []string{gwA, gwB, gwD}},
+		{"gwC+gwB+gwD", []string{gwC, gwB, gwD}},
+		{"all four", []string{gwA, gwB, gwC, gwD}},
+	} {
+		readings := map[string]*reading{}
+		for i, gw := range c.gws {
+			readings[gw] = &reading{posEMA: -60 - float64(i), lastSeen: now}
+		}
+		if _, _, ok := trilaterate(readings, now); !ok {
+			t.Errorf("%s: ok = false, want a solution — only the near-collinear triple should be refused", c.name)
+		}
+	}
+}
+
+// A gateway that can barely hear the beacon contributes noise dressed up as a
+// distance. In the recording the gateway that only ever heard the trolley at
+// -79..-81 dBm was also the one that completed the near-collinear triple.
+func TestWeakAnchorsDoNotCarryDistance(t *testing.T) {
+	now := time.Now()
+	readings := map[string]*reading{
+		gwA: {posEMA: -60, lastSeen: now},
+		gwC: {posEMA: -65, lastSeen: now},
+		gwD: {posEMA: minAnchorRSSI - 2, lastSeen: now}, // too faint to measure with
+	}
+	if n := len(strongAnchors(freshAnchors(readings, now))); n != 2 {
+		t.Errorf("strongAnchors kept %d anchors, want 2 (the faint one carries no distance)", n)
+	}
+	// Two usable anchors left, so this is the 2-gateway case, not a solve.
+	if _, _, n, ok := rawPosition(readings, now); !ok || n != 2 {
+		t.Errorf("rawPosition n=%d ok=%v, want the 2-gateway fallback", n, ok)
+	}
+}
+
+// The floor must not make a faintly-heard asset vanish from the map. The
+// single-gateway fallback uses only the gateway's identity, never a distance,
+// so "over by this gateway" survives a weak reading intact.
+func TestFaintlyHeardAssetStillGetsAPosition(t *testing.T) {
+	now := time.Now()
+	readings := map[string]*reading{
+		gwA: {posEMA: minAnchorRSSI - 10, lastSeen: now},
+	}
+	x, y, n, ok := rawPosition(readings, now)
+	if !ok || n != 1 {
+		t.Fatalf("rawPosition n=%d ok=%v, want the gateway's own position", n, ok)
+	}
+	ax, ay := gwM(gwA)
+	if !approxEqual(x, ax) || !approxEqual(y, ay) {
+		t.Errorf("rawPosition = (%v,%v), want gwA's own position (%v,%v)", x, y, ax, ay)
+	}
+}
+
 // trilaterate is the raw, single-shot solver (no filtering), so these
 // exercise it directly rather than through Tracker.Observe.
 
-func TestTrilaterateRecoversKnownPoint(t *testing.T) {
-	now := time.Now()
+func TestSolveAnchorsRecoversKnownPoint(t *testing.T) {
 	// A point with an exact, hand-computed distance to three real gateways,
-	// so trilaterate has to solve back to it exactly, not just approximately.
+	// so the solve has to return it exactly, not just approximately.
 	// Placed 20 m east and 15 m south of gwA, so it's metres away from every
 	// gateway wherever the registry puts them.
+	//
+	// gwD rather than gwB: {gwA, gwB, gwC} enclose only 73 m² and condition
+	// at 11-29, so solveAnchors now refuses them (see
+	// TestSolveAnchorsRefusesIllConditionedConstellation). Exact distances
+	// would still solve exactly there — conditioning only bites once there is
+	// error to amplify — but the solver is not reachable with that triple any
+	// more, and the point of this test is the algebra, not the geometry.
+	// Built as anchors and handed straight to solveAnchors, rather than as
+	// readings through trilaterate. This is a test of the algebra, and it has
+	// to stay independent of the path-loss constants: under the present
+	// (known wrong) calibration a true 25 m maps to -94 dBm, which the
+	// minAnchorRSSI floor correctly refuses, so the same test routed through
+	// trilaterate would measure calibration rather than arithmetic. The floor
+	// and the freshness window have their own tests.
 	ax, ay := gwM(gwA)
 	wantX, wantY := ax+20, ay+15
-	dist := func(mac string) float64 {
+	anchorAt := func(mac string) anchor {
 		gx, gy := gwM(mac)
-		return math.Hypot(wantX-gx, wantY-gy)
+		return anchor{gx, gy, math.Hypot(wantX-gx, wantY-gy), -60}
 	}
-	readings := map[string]*reading{
-		gwA: {posEMA: distanceToRSSI(dist(gwA)), lastSeen: now},
-		gwC: {posEMA: distanceToRSSI(dist(gwC)), lastSeen: now},
-		gwB: {posEMA: distanceToRSSI(dist(gwB)), lastSeen: now},
-	}
-	x, y, ok := trilaterate(readings, now)
+
+	x, y, ok := solveAnchors([]anchor{anchorAt(gwA), anchorAt(gwC), anchorAt(gwD)})
 	if !ok {
 		t.Fatal("ok = false, want true")
 	}
 	const epsilon = 1e-6
 	if math.Abs(x-wantX) > epsilon || math.Abs(y-wantY) > epsilon {
-		t.Errorf("trilaterate = (%v,%v), want (%v,%v)", x, y, wantX, wantY)
+		t.Errorf("solveAnchors = (%v,%v), want (%v,%v)", x, y, wantX, wantY)
 	}
 }
 

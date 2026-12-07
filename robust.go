@@ -41,6 +41,19 @@ const (
 	// restarts from the median of those rejected points instead of locking
 	// itself out forever.
 	gateResetN = 5
+	// resetMinAnchors is how many gateways a rejected point must have come
+	// from before it may count towards that restart. Only a trilaterated fix
+	// qualifies: the 1- and 2-gateway fallbacks in rawPosition are positions
+	// of convenience — a gateway's own location, or a point on the line
+	// between two — so a run of them is not evidence that the asset moved
+	// there, it is evidence that we have stopped being able to see it
+	// properly. Without this, five 1-gateway fallbacks in a row teleport the
+	// asset onto a gateway and the dot appears to wander between gateways.
+	//
+	// It cannot lock the filter out: the posFreshWindow check in update
+	// re-bootstraps from the next point of any quality once nothing has been
+	// accepted for that long.
+	resetMinAnchors = 3
 	// Points further than this outside the map edges are dropped outright.
 	offMapMarginM = 30.0
 	// A point in the water further than this from any land or pier is
@@ -92,8 +105,11 @@ func (f *robustTriFilter) reset(p pointM, hist []pointM, now time.Time) {
 	f.ok = true
 }
 
-// update folds one raw trilaterated point (map metres) into the filter.
-func (f *robustTriFilter) update(x, y float64, now time.Time) {
+// update folds one raw point (map metres) into the filter. anchors is how
+// many gateways produced it, as rawPosition reports: it does not affect
+// whether the point is accepted, only whether a rejected one is allowed to
+// pull the filter somewhere new (resetMinAnchors).
+func (f *robustTriFilter) update(x, y float64, anchors int, now time.Time) {
 	// Off the map: never a plausible position, and not evidence of a move.
 	if x < -offMapMarginM || y < -offMapMarginM || x > mapWidthM+offMapMarginM || y > mapHeightM+offMapMarginM {
 		return
@@ -118,6 +134,9 @@ func (f *robustTriFilter) update(x, y float64, now time.Time) {
 
 	// 1. Gate.
 	if math.Hypot(x-f.x, y-f.y) > gateSlackM+gateMaxSpeedMS*dt {
+		if anchors < resetMinAnchors {
+			return // too weakly sourced to argue the asset has moved here
+		}
 		f.rejected = append(f.rejected, p)
 		if len(f.rejected) >= gateResetN {
 			f.reset(medianPoint(f.rejected), f.rejected, now)

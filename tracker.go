@@ -54,6 +54,33 @@ const (
 	// gateway is loudest; a distance needs to know how loud, which takes far
 	// more samples to settle.
 	posEMAAlpha = 0.05
+
+	// minAnchorRSSI is the weakest smoothed reading allowed to contribute a
+	// distance. Below it the path-loss model is reading mostly noise: in the
+	// 2026-12-07 marina recording the one gateway that only ever heard the
+	// trolley at -79..-81 dBm contributed 32 of 418 readings and dragged the
+	// fix into the worst constellation available (see maxAnchorCond).
+	//
+	// This governs position only. Zone resolution compares zoneEMA and is
+	// untouched: a faint gateway is still perfectly good evidence of which
+	// end of the marina an asset is at, which is all a zone claims.
+	minAnchorRSSI = -78.0
+
+	// maxAnchorCond caps how ill-conditioned an anchor constellation may be
+	// before its solution is refused. It is the condition number of A in
+	// A·[x,y]ᵀ=b, so it measures directly how much the solve amplifies error
+	// in the distances.
+	//
+	// Scale matters here. The old guard, |det| < 1e-9, could never fire: det
+	// grows with the fourth power of the gateway separations, so for this
+	// marina's gateways (24-65 m apart) even the worst triple scores 3.4e5,
+	// fourteen orders of magnitude above that threshold. Measured on the real
+	// registry, the three usable constellations condition at 2.3-3.0 while
+	// {aallonmurtaja, clubhouse etela, kalastus} — whose anchors enclose
+	// 73 m² against the others' 551-1262 m² — conditions at 29 and solved to
+	// a point 119 m away from where every other constellation put the same
+	// asset. 10 sits in the empty space between those two groups.
+	maxAnchorCond = 10.0
 )
 
 // rssiToDistance converts a smoothed RSSI reading to an estimated distance in
@@ -91,16 +118,17 @@ func rssiToDistance(rssiEMA float64) float64 {
 // The raw solution is noisy (RSSI swings several dBm even for a beacon that
 // isn't moving) and occasionally lands far off; robust.go filters it.
 func trilaterate(readings map[string]*reading, now time.Time) (x, y float64, ok bool) {
-	pts := freshAnchors(readings, now)
+	pts := strongAnchors(freshAnchors(readings, now))
 	if len(pts) < 3 {
 		return 0, 0, false
 	}
 	return solveAnchors(pts)
 }
 
-// anchor is one gateway that heard the beacon recently: its position and the
-// RSSI-derived distance to the beacon, in map metres.
-type anchor struct{ x, y, d float64 }
+// anchor is one gateway that heard the beacon recently: its position, the
+// RSSI-derived distance to the beacon (both in map metres) and the smoothed
+// reading that distance came from.
+type anchor struct{ x, y, d, rssi float64 }
 
 // freshAnchors returns every registered gateway with a reading inside
 // posFreshWindow, nearest (loudest) first.
@@ -114,13 +142,29 @@ func freshAnchors(readings map[string]*reading, now time.Time) []anchor {
 		if z == nil {
 			continue // reading from a MAC not in the registry
 		}
-		pts = append(pts, anchor{z.xM, z.yM, rssiToDistance(r.posEMA)})
+		pts = append(pts, anchor{z.xM, z.yM, rssiToDistance(r.posEMA), r.posEMA})
 	}
 	sort.Slice(pts, func(i, j int) bool { return pts[i].d < pts[j].d })
 	return pts
 }
 
-// solveAnchors is trilaterate's least-squares solve over 3+ anchors.
+// strongAnchors drops the anchors whose reading is too weak to carry a
+// distance (minAnchorRSSI). pts must be sorted as freshAnchors returns it:
+// rssiToDistance is strictly decreasing in RSSI, so nearest-first is also
+// loudest-first and the anchors that survive are a prefix.
+func strongAnchors(pts []anchor) []anchor {
+	for i, p := range pts {
+		if p.rssi < minAnchorRSSI {
+			return pts[:i]
+		}
+	}
+	return pts
+}
+
+// solveAnchors is trilaterate's least-squares solve over 3+ anchors. It
+// refuses a constellation whose geometry would amplify distance error beyond
+// maxAnchorCond — anchors in a near-straight line, or bunched close together
+// relative to their spread.
 func solveAnchors(pts []anchor) (x, y float64, ok bool) {
 	ref := pts[0]
 	var sumAA, sumAB, sumBB, sumAC, sumBC float64
@@ -135,9 +179,26 @@ func solveAnchors(pts []anchor) (x, y float64, ok bool) {
 		sumBC += b * c
 	}
 	det := sumAA*sumBB - sumAB*sumAB
-	if math.Abs(det) < 1e-9 {
-		return 0, 0, false // anchors too close to collinear to solve
+	if det <= 0 {
+		return 0, 0, false // singular: the anchors are exactly collinear
 	}
+
+	// AᵀA is 2x2 and symmetric positive definite here, so its eigenvalues
+	// come straight out of the trace and determinant, and cond(A) is the
+	// square root of their ratio. Note this depends only on where the
+	// gateways are, not on the distances: conditioning is a property of the
+	// constellation, so a bad one is bad for every reading it ever produces.
+	tr := sumAA + sumBB
+	disc := tr*tr/4 - det
+	if disc < 0 {
+		disc = 0 // symmetric PD: only float error can put this below zero
+	}
+	root := math.Sqrt(disc)
+	lMax, lMin := tr/2+root, tr/2-root
+	if lMin <= 0 || math.Sqrt(lMax/lMin) > maxAnchorCond {
+		return 0, 0, false
+	}
+
 	x = (sumAC*sumBB - sumBC*sumAB) / det
 	y = (sumAA*sumBC - sumAB*sumAC) / det
 	return x, y, true
@@ -153,29 +214,35 @@ func solveAnchors(pts []anchor) (x, y float64, ok bool) {
 //     ratio of their distances, so it sits nearer the louder one. Two
 //     circles meet in two points (one either side of that line) and nothing
 //     says which is right, so the line between them is the honest guess.
-//     Also used when 3+ anchors are too close to collinear to trilaterate.
+//     Also used when 3+ anchors are too ill-conditioned to trilaterate.
 //   - 1: that gateway's own position.
+//
+// The minAnchorRSSI floor applies to the first two cases, which use an
+// estimated distance, and not to the third, which uses only the gateway's
+// identity: "somewhere near this gateway" survives a faint reading intact,
+// so a barely-heard asset still appears on the map rather than vanishing.
 //
 // ok is false only when no registered gateway has heard the beacon recently.
 func rawPosition(readings map[string]*reading, now time.Time) (x, y float64, n int, ok bool) {
-	pts := freshAnchors(readings, now)
-	if len(pts) == 0 {
+	fresh := freshAnchors(readings, now)
+	if len(fresh) == 0 {
 		return 0, 0, 0, false
 	}
+	pts := strongAnchors(fresh)
 	if len(pts) >= 3 {
 		if x, y, ok := solveAnchors(pts); ok {
 			return x, y, len(pts), true
 		}
 	}
-	if len(pts) == 1 {
-		return pts[0].x, pts[0].y, 1, true
+	if len(pts) >= 2 {
+		a, b := pts[0], pts[1] // the two nearest
+		t := 0.5
+		if a.d+b.d > 0 {
+			t = a.d / (a.d + b.d)
+		}
+		return a.x + t*(b.x-a.x), a.y + t*(b.y-a.y), 2, true
 	}
-	a, b := pts[0], pts[1] // the two nearest
-	t := 0.5
-	if a.d+b.d > 0 {
-		t = a.d / (a.d + b.d)
-	}
-	return a.x + t*(b.x-a.x), a.y + t*(b.y-a.y), 2, true
+	return fresh[0].x, fresh[0].y, 1, true
 }
 
 // reading is the smoothed signal for one (asset, gateway) pair: two EMAs over
@@ -209,7 +276,7 @@ func (a *assetTrack) updatePosition(now time.Time) {
 		return
 	}
 	a.posGateways = n
-	a.robust.update(x, y, now)
+	a.robust.update(x, y, n, now)
 }
 
 // Tracker holds all in-memory state: per-asset signal readings and gateway
